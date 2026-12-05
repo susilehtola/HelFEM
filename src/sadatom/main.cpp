@@ -48,6 +48,48 @@ using namespace helfem;
 // 16, right-justified in a field of width 24, preceded by one space.
 // Replicating the arma format keeps the emitted .dat files byte-identical
 // to the pre-migration output.
+
+// Density ingredients of the radial density matrix P with per-l cube Pl,
+// on the quadrature grid. Columns: 0 rho  1 grad(rho)  2 lapl(rho)  3 tau.
+static helfem::Matrix density_ingredients(
+    const helfem::sadatom::basis::TwoDBasis & basis,
+    const helfem::Matrix & P, const helfem::Cube & Pl) {
+  const helfem::Vector rho = basis.electron_density(P);
+  helfem::Matrix ing(rho.size(), 4);
+  ing.col(0) = rho;
+  ing.col(1) = basis.electron_density_gradient(P);
+  ing.col(2) = basis.electron_density_laplacian(P);
+  ing.col(3) = basis.kinetic_energy_density(Pl);
+  return ing;
+}
+
+// The converged density split into its spin channels: radial density
+// matrices Pa, Pb and per-l cubes Pla, Plb. A restricted result holds
+// the total density in its alpha slots, so each channel is half of it.
+struct SpinDensities {
+  helfem::Matrix Pa, Pb;
+  helfem::Cube Pla, Plb;
+};
+static SpinDensities spin_densities(
+    const helfem::sadatom::scf::AtomicSCFResult & res, bool restricted) {
+  SpinDensities d;
+  if (restricted) {
+    d.Pa = 0.5 * res.Prad;
+    d.Pla = res.Pl_a;
+    for (auto & P : d.Pla) P *= 0.5;
+    d.Pb = d.Pa;
+    d.Plb = d.Pla;
+  } else {
+    d.Pla = res.Pl_a;
+    d.Plb = res.Pl_b;
+    d.Pa = helfem::Matrix::Zero(res.Prad.rows(), res.Prad.cols());
+    d.Pb = d.Pa;
+    for (const auto & P : d.Pla) d.Pa += P;
+    for (const auto & P : d.Plb) d.Pb += P;
+  }
+  return d;
+}
+
 // Assemble the radial effective-potential table for the converged
 // density in `res`, using exchange/correlation ids (xp_func, cp_func)
 // for the xc screening. Mirrors the bespoke SCFSolver::{Restricted,
@@ -76,27 +118,19 @@ static helfem::Matrix effective_potential_table(
     vxc = basis.xc_screening(P, xp_func, cp_func);
   } else {
     // Averaged spin-unrestricted xc screening.
-    helfem::Matrix Pa = helfem::Matrix::Zero(P.rows(), P.cols());
-    helfem::Matrix Pb = helfem::Matrix::Zero(P.rows(), P.cols());
-    for (size_t l = 0; l < res.Pl_a.size(); ++l) Pa += res.Pl_a[l];
-    for (size_t l = 0; l < res.Pl_b.size(); ++l) Pb += res.Pl_b[l];
+    const SpinDensities d = spin_densities(res, restricted);
     // xc_screening returns (Npoints, 2); rowwise mean averages the spin
     // channels, matching arma::mean(., 1).
-    vxc = basis.xc_screening(Pa, Pb, xp_func, cp_func).rowwise().mean();
+    vxc = basis.xc_screening(d.Pa, d.Pb, xp_func, cp_func).rowwise().mean();
   }
 
   const helfem::Vector Zeff = vcoul + vxc;
-  const helfem::Vector rho  = basis.electron_density(P);
-  const helfem::Vector grho = basis.electron_density_gradient(P);
-  const helfem::Vector lrho = basis.electron_density_laplacian(P);
-  const helfem::Vector tau  = basis.kinetic_energy_density(Pl);
+  const helfem::Matrix ing = density_ingredients(basis, P, Pl);
+  const helfem::Vector rho = ing.col(0);
 
   helfem::Matrix result(r.size(), 9);
   result.col(0) = r;
-  result.col(1) = rho;
-  result.col(2) = grho;
-  result.col(3) = lrho;
-  result.col(4) = tau;
+  result.middleCols(1, 4) = ing;
   result.col(5) = vcoul;
   result.col(6) = vxc;
   result.col(7) = wt;
@@ -219,7 +253,7 @@ int main(int argc, char **argv) {
   // data used to build the SAP guess (see src/general/sap.cpp).
   parser.add<std::string>("pot", 0, "functional for the effective/SAP potential; 'none' writes no table", false, "none");
   parser.add<bool>("savepot", 0, "also save the xc screening potential to xcpot.dat?", false, false);
-  parser.add<bool>("saveing", 0, "also save the density ingredients to xcing.dat?", false, false);
+  parser.add<bool>("saveing", 0, "save the density ingredients to xcing.dat, and per spin channel to xcing_spin.dat?", false, false);
   parser.add<bool>("saveorb", 0, "save radial orbitals to orbs_<El>_<spin>_l<l>.dat?", false, false);
 
   parser.add<bool>("completeness", 0, "write GTO/STO completeness + importance profiles?", false, false);
@@ -440,6 +474,26 @@ int main(int argc, char **argv) {
       sadatom::print_orbital_table(result.basis, result.orbs_b, result.occs_orb_b,
                                    result.orb_E_b, 0, result.orbs_b.size(), "Beta");
     }
+
+    // Electrons per l and spin, from the exact (possibly fractional)
+    // occupations: the configuration at a glance.
+    printf("\nElectrons per l:");
+    for (size_t l = 0; l < nl; ++l)
+      printf("  %8s", ("l=" + std::to_string(l)).c_str());
+    printf("\n");
+    auto print_row = [&](const char * label, const std::vector<helfem::Vector> & occs) {
+      printf("  %-14s", label);
+      for (size_t l = 0; l < nl; ++l)
+        printf("  %8.5f", l < occs.size() ? occs[l].sum() : 0.0);
+      printf("\n");
+    };
+    if (restricted) {
+      print_row("total", result.occs_orb_a);
+    } else {
+      print_row("alpha", result.occs_orb_a);
+      print_row("beta", result.occs_orb_b);
+    }
+    fflush(stdout);
   }
 
   // Density / atomic-size diagnostics (parity with bespoke gensap).
@@ -547,21 +601,51 @@ int main(int argc, char **argv) {
       if (verbosity >= 1)
         printf("Saved xc screening potential to xcpot.dat\n");
     }
-    if (saveing) {
-      // density ingredients: [r, rho, grad, lapl, tau]
-      helfem::Matrix ing(pot.rows(), 5);
-      ing.col(0) = pot.col(0);
-      ing.col(1) = pot.col(1);
-      ing.col(2) = pot.col(2);
-      ing.col(3) = pot.col(3);
-      ing.col(4) = pot.col(4);
-      io::write_raw_ascii("xcing.dat", ing);
-      if (verbosity >= 1)
-        printf("Saved density ingredients to xcing.dat\n");
-    }
-  } else if (savepot || saveing) {
+  } else if (savepot) {
     if (verbosity >= 1)
-      printf("No functional active (HF) -- no xc potential/ingredients to save.\n");
+      printf("No functional active (HF) -- no xc potential to save.\n");
+  }
+
+  // Density ingredients: the total density in xcing.dat and each spin
+  // channel in xcing_spin.dat, on the grid and with the normalization of
+  // result_<El>.dat. They need no potential functional. A restricted
+  // result is written as two equal halves, so that a consumer of a
+  // spin-polarized functional need not branch.
+  if (saveing) {
+    const helfem::sadatom::basis::TwoDBasis & basis = result.basis;
+    const helfem::Vector r  = basis.radii();
+    const helfem::Vector wt = basis.quadrature_weights();
+    const SpinDensities d = spin_densities(result, restricted);
+    helfem::Cube Pl = d.Pla;
+    for (size_t l = 0; l < Pl.size(); ++l) Pl[l] += d.Plb[l];
+
+    // [r, rho, grad, lapl, tau]
+    helfem::Matrix ing(r.size(), 5);
+    ing.col(0) = r;
+    ing.rightCols(4) = density_ingredients(basis, result.Prad, Pl);
+    io::write_raw_ascii("xcing.dat", ing);
+
+    // [r, weight, rho_a, rho_b, grad_a, grad_b, lapl_a, lapl_b, tau_a, tau_b]
+    const helfem::Matrix ia = density_ingredients(basis, d.Pa, d.Pla);
+    const helfem::Matrix ib = density_ingredients(basis, d.Pb, d.Plb);
+    helfem::Matrix spin(r.size(), 10);
+    spin.col(0) = r;
+    spin.col(1) = wt;
+    for (int c = 0; c < 4; ++c) {
+      spin.col(2 + 2 * c) = ia.col(c);
+      spin.col(3 + 2 * c) = ib.col(c);
+    }
+    io::write_raw_ascii("xcing_spin.dat", spin);
+
+    if (verbosity >= 1) {
+      auto nel = [&](const helfem::Vector & rho) {
+        return (wt.array() * rho.array() * r.array() * r.array()).sum();
+      };
+      printf("Electron density by quadrature: %.10e = %.10e (alpha) + %.10e (beta)\n",
+             nel(ing.col(1)), nel(ia.col(0)), nel(ib.col(0)));
+      printf("Saved density ingredients to xcing.dat and xcing_spin.dat\n");
+      fflush(stdout);
+    }
   }
 
   return 0;
