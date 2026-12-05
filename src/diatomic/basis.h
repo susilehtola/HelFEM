@@ -344,8 +344,11 @@ namespace helfem {
         CoulombBlocks coulomb_blocks(const helfem::Matrix & A, const helfem::Matrix & B) const;
         /// J X, or J^T X
         helfem::Matrix apply(const CoulombBlocks & J, const helfem::Matrix & X, bool transpose) const;
-        /// Form exchange matrix
-        helfem::Matrix exchange(const helfem::Matrix & P) const;
+        /// Form exchange matrix. With mirror_symmetric, P is known to be
+        /// symmetric under m -> -m, as with absm_symmetric, and only the
+        /// m >= 0 half of K is built; otherwise that is detected, to
+        /// roundoff.
+        helfem::Matrix exchange(const helfem::Matrix & P, bool mirror_symmetric = false) const;
 
 
         /// Assemble the symmetric 2-channel in-element two-electron kernel for

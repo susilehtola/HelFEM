@@ -156,10 +156,26 @@ namespace helfem {
       /// state at C. `weights`, one per state from the lowest root up,
       /// average the energy over that many roots; they are normalized to
       /// sum to one, and empty means the ground state alone.
+      ///
+      /// `mirror`, when given, is the reflection m -> -m of the active
+      /// orbitals: mirror[t] is the active orbital that is t's image, and t
+      /// itself for m = 0. A state with M_L = 0 is mapped onto itself by
+      /// that reflection, up to a sign, so its RDMs are invariant; every RDM
+      /// from the CI is then averaged with its reflection. That changes no
+      /// energy and no gradient -- the rotation of an orbital is tied to its
+      /// image's, so its gradient already sums the two -- and removes the odd
+      /// part, which is CI convergence noise, and which would otherwise make
+      /// the active density fail exchange()'s m-mirror test to the bit.
+      /// Give it only if every orbital in C, not only the active ones, has
+      /// its image among the copies of its shell: then every density the
+      /// CASSCF builds is mirror symmetric, and its exchange builds are told
+      /// so (JKProvider::exchange_mirrored). Throws std::logic_error if the
+      /// active Hamiltonian is not invariant under it.
       CASSCF(const JKProvider & jk, const helfem::Matrix & S, CASCI & ci,
              helfem::Matrix C, Eigen::Index ninact, Eigen::Index nact,
              const std::vector<int> & label = {}, const std::vector<int> & shell = {},
-             Coupling coupling = Coupling::TwoStep, std::vector<double> weights = {});
+             Coupling coupling = Coupling::TwoStep, std::vector<double> weights = {},
+             std::vector<Eigen::Index> mirror = {});
 
       CASSCFResult run(const CASSCFOptions & opt);
 
@@ -192,6 +208,19 @@ namespace helfem {
       std::vector<Rotation> pairs_;
       Coupling coupling_;
       std::vector<double> weights_;
+      /// The orbitals of each symmetry block, in ascending order, and the
+      /// basis functions they are expanded in. Rotations never cross
+      /// blocks, so the orbitals are rotated and orthonormalized block by
+      /// block, over the block's own basis functions: done over all
+      /// orbitals at once, roundoff would leak every orbital into every
+      /// other block's functions, and done over all rows, the +m and -m
+      /// images -- which hold the same numbers in different rows -- would
+      /// round differently and stop being exact images.
+      std::vector<std::vector<Eigen::Index>> blocks_, block_rows_;
+      /// The reflection of the active orbitals; empty for none.
+      std::vector<Eigen::Index> mirror_;
+      /// The CI's RDMs <L|...|R>, averaged with their reflection.
+      RDMs rdms(const std::vector<double> & L, const std::vector<double> & R) const;
 
       /// State at the current point: energy, CI vector (determinants and
       /// CSFs), sigma of the state in CSFs, the integrals, RDMs and the

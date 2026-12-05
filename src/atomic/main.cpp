@@ -994,10 +994,18 @@ int main(int argc, char **argv) {
     std::tie(Pa_scf, Pb_scf) = helfem::scf_driver::assemble_final_density<OOO_Real>(
         Nbf, restricted, dsym, Sinvh, scfsolver.get_orbitals(),
         scfsolver.get_orbital_occupations());
+    // The CAS needs the m of its orbitals, to put the CI in one M_L sector,
+    // tie the +m and -m images and symmetrize the RDMs under m -> -m; the
+    // exact solution has that symmetry whatever the SCF was run in.
+    const int csymm = (symm_eff == 0) ? 1 : symm_eff;
+    const std::vector<std::vector<Eigen::Index>> cdsym =
+        (csymm == symm_eff) ? dsym : basis.sym_idx(csymm);
+    const std::vector<helfem::Matrix> cSinvh =
+        (csymm == symm_eff) ? Sinvh : helfem::scf_driver::build_per_block_Sinvh(S, cdsym);
     const helfem::atomic::basis::AtomicCASEngine jk(basis, T + Vnuc + Vel + Vconf);
     helfem::cas::KokkosScope kokkos;
     const helfem::cas::CASSCFResult cres = helfem::cas::casscf_from_scf(
-        jk, S, Pa_scf + Pb_scf, dsym, Sinvh, block_descriptions, basis.sym_m(symm_eff), Ntot,
+        jk, S, Pa_scf + Pb_scf, cdsym, cSinvh, basis.sym_labels(csymm), basis.sym_m(csymm), Ntot,
         helfem::cas::request(parser, verbosity));
     helfem::cas::print_total_energies(cres, Enucr);
 #else

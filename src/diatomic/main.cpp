@@ -1124,9 +1124,11 @@ int main(int argc, char **argv) {
     // The CAS itself needs one block per spatial orbital, i.e. signed m:
     // a --symmetry=3 block stands for two orbitals the CI must be free to
     // occupy differently. Their equivalence is kept by tying the +m and -m
-    // rotations instead (see cas::canonical_orbitals), which also means
-    // exchange() can no longer assume m-symmetric densities.
-    const int csymm = (symm == 3) ? 1 : symm;
+    // rotations instead (see cas::canonical_orbitals), and for M_L = 0 by
+    // symmetrizing the RDMs, whatever symmetry the SCF was run in: the
+    // exact solution has it, and imposing it keeps every density the CAS
+    // builds m-mirror symmetric, which exchange() detects and exploits.
+    const int csymm = 1;
     const std::vector<std::vector<Eigen::Index>> cdsym =
         (csymm == symm) ? dsym : basis.sym_idx(csymm);
     const std::vector<helfem::Matrix> cSinvh =

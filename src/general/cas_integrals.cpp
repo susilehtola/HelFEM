@@ -47,19 +47,20 @@ namespace helfem {
       return std::make_unique<DenseCoulomb>(coulomb(A * B.transpose()));
     }
 
-    helfem::Matrix closed_shell_veff(const JKProvider & jk, const helfem::Matrix & P) {
+    helfem::Matrix closed_shell_veff(const JKProvider & jk, const helfem::Matrix & P,
+                                     bool mirrored) {
       // exchange() wants a SPIN density and returns the signed contribution to
       // be added; for a closed shell the spin density is P/2.
-      return jk.coulomb(P) + jk.exchange(0.5 * P);
+      return jk.coulomb(P) + (mirrored ? jk.exchange_mirrored(0.5 * P) : jk.exchange(0.5 * P));
     }
 
     helfem::Matrix inactive_fock(const JKProvider & jk, const helfem::Matrix & C,
-                                 Eigen::Index ninact, double & E_inactive) {
+                                 Eigen::Index ninact, double & E_inactive, bool mirrored) {
       const helfem::Matrix Ci = C.leftCols(ninact);
       const helfem::Matrix P =
           (ninact > 0) ? helfem::Matrix(2.0 * Ci * Ci.transpose())
                        : helfem::Matrix(helfem::Matrix::Zero(C.rows(), C.rows()));
-      const helfem::Matrix veff = closed_shell_veff(jk, P);
+      const helfem::Matrix veff = closed_shell_veff(jk, P, mirrored);
       E_inactive = (P * jk.hcore()).trace() + 0.5 * (P * veff).trace();
       return jk.hcore() + veff;
     }
@@ -109,10 +110,10 @@ namespace helfem {
     }
 
     CASPoint::CASPoint(const JKProvider & jk, const helfem::Matrix & C,
-                       Eigen::Index ninact, Eigen::Index nact)
-        : jk_(jk), C_(C), ninact_(ninact), nact_(nact) {
+                       Eigen::Index ninact, Eigen::Index nact, bool mirrored)
+        : jk_(jk), C_(C), ninact_(ninact), nact_(nact), mirrored_(mirrored) {
       const Eigen::Index n = nact, nocc = ninact + nact;
-      Vi_ = inactive_fock(jk, C, ninact, ah_.E_inactive);
+      Vi_ = inactive_fock(jk, C, ninact, ah_.E_inactive, mirrored);
       FIo_ = C.transpose() * (Vi_ * C.leftCols(nocc));
 
       // One Coulomb build per unordered active pair. J[P^T] = J[P]^T, since
@@ -164,7 +165,7 @@ namespace helfem {
       // transition density's only once.
       if (Va_D_.size() == 0 || Va_D_ != D) {
         const helfem::Matrix Ca = C_.middleCols(ninact_, nact_);
-        Va_ = closed_shell_veff(jk_, Ca * D * Ca.transpose());
+        Va_ = closed_shell_veff(jk_, Ca * D * Ca.transpose(), mirrored_);
         Va_D_ = D;
       }
       return Va_;
@@ -214,13 +215,13 @@ namespace helfem {
       helfem::Matrix dPI = 2.0 * Cxi * Ci.transpose();
       dPI += dPI.transpose().eval();
       const helfem::Matrix dVi =
-          (ni > 0) ? closed_shell_veff(jk_, dPI) : helfem::Matrix(helfem::Matrix::Zero(norb, norb));
+          (ni > 0) ? closed_shell_veff(jk_, dPI, mirrored_) : helfem::Matrix(helfem::Matrix::Zero(norb, norb));
       helfem::Matrix dPA = Cxa * D * Ca.transpose();
       dPA += dPA.transpose().eval();
       // dVa reaches the inactive columns only, through Ci; so does the
       // transition density's build, so fold it in (see the header).
       const helfem::Matrix dVa = closed_shell_veff(
-          jk_, (Dt && ni > 0) ? helfem::Matrix(dPA + Ca * (*Dt) * Ca.transpose()) : dPA);
+          jk_, (Dt && ni > 0) ? helfem::Matrix(dPA + Ca * (*Dt) * Ca.transpose()) : dPA, mirrored_);
       const helfem::Matrix & Va = active_veff(D);
 
       // d(C^T V C)/dt = dkap^T (C^T V C) + C^T V (C dkap) + C^T dV C, over

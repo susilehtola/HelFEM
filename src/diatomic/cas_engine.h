@@ -81,6 +81,9 @@ namespace helfem {
         helfem::Matrix exchange(const helfem::Matrix & P) const override {
           return basis_.exchange(P);
         }
+        helfem::Matrix exchange_mirrored(const helfem::Matrix & P) const override {
+          return basis_.exchange(P, true);
+        }
 
         const helfem::Matrix & hcore() const override { return hcore_; }
 

@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <stdexcept>
 
 namespace helfem {
@@ -92,6 +93,21 @@ namespace helfem {
         double s = 0.0;
         for (size_t i = 0; i < a.size(); i++) s += a[i] * b[i];
         return s;
+      }
+
+      /// The (n,n,n,n) row-major tensor d with every index sent through pi.
+      std::vector<double> permuted(const std::vector<double> & d,
+                                   const std::vector<Eigen::Index> & pi) {
+        const size_t n = pi.size();
+        std::vector<double> out(d.size());
+        for (size_t t = 0; t < n; t++)
+          for (size_t u = 0; u < n; u++)
+            for (size_t v = 0; v < n; v++)
+              for (size_t w = 0; w < n; w++)
+                out[((t * n + u) * n + v) * n + w] =
+                    d[(((size_t) pi[t] * n + (size_t) pi[u]) * n + (size_t) pi[v]) * n
+                      + (size_t) pi[w]];
+        return out;
       }
 
       /// v minus its component along the unit vector u.
@@ -412,10 +428,20 @@ namespace helfem {
     CASSCF::CASSCF(const JKProvider & jk, const helfem::Matrix & S, CASCI & ci,
                    helfem::Matrix C, Eigen::Index ninact, Eigen::Index nact,
                    const std::vector<int> & label, const std::vector<int> & shell,
-                   Coupling coupling, std::vector<double> weights)
+                   Coupling coupling, std::vector<double> weights,
+                   std::vector<Eigen::Index> mirror)
         : jk_(jk), S_(S), ci_(ci), ninact_(ninact), nact_(nact),
           pairs_(rotation_pairs(C.cols(), ninact, nact, label, shell)), coupling_(coupling),
-          weights_(weights.empty() ? std::vector<double>{1.0} : std::move(weights)) {
+          weights_(weights.empty() ? std::vector<double>{1.0} : std::move(weights)),
+          mirror_(std::move(mirror)) {
+      if (!mirror_.empty()) {
+        if ((Eigen::Index) mirror_.size() != nact)
+          throw std::invalid_argument("CASSCF: the reflection needs one image per active orbital");
+        for (Eigen::Index t = 0; t < nact; t++)
+          if (mirror_[(size_t) t] < 0 || mirror_[(size_t) t] >= nact
+              || mirror_[(size_t) mirror_[(size_t) t]] != t)
+            throw std::invalid_argument("CASSCF: the reflection of the active orbitals is not an involution");
+      }
       double wsum = 0.0;
       for (double w : weights_) {
         if (!(w > 0.0))
@@ -423,17 +449,57 @@ namespace helfem {
         wsum += w;
       }
       for (double & w : weights_) w /= wsum;
+      {
+        std::map<int, std::vector<Eigen::Index>> bl;
+        for (Eigen::Index i = 0; i < C.cols(); i++)
+          bl[label.empty() ? 0 : label[(size_t) i]].push_back(i);
+        for (auto & b : bl) {
+          std::vector<Eigen::Index> rows;
+          for (Eigen::Index i = 0; i < C.rows(); i++)
+            if (C(i, b.second).cwiseAbs().maxCoeff() > 0.0)
+              rows.push_back(i);
+          blocks_.push_back(std::move(b.second));
+          block_rows_.push_back(std::move(rows));
+        }
+      }
       if (weights_.size() > 1 && coupling_ == Coupling::Coupled)
         throw std::logic_error("CASSCF: state averaging is two-step only; the coupled "
                                "parametrization has no rotations among the averaged "
                                "roots.\n");
       // Both parametrizations start from the CASCI ground state at C.
       C = orthonormalized(C);
-      trial_ = std::make_unique<CASPoint>(jk_, C, ninact_, nact_);
+      trial_ = std::make_unique<CASPoint>(jk_, C, ninact_, nact_, !mirror_.empty());
+      if (!mirror_.empty()) {
+        // The RDMs are invariant only if H is; a sign convention between
+        // the +m and -m basis functions would show up here.
+        const ActiveHamiltonian & ah = trial_->hamiltonian();
+        const std::vector<double> pe = permuted(ah.eri, mirror_);
+        double dev = (ah.h_eff - ah.h_eff(mirror_, mirror_)).cwiseAbs().maxCoeff(), big = 1.0;
+        for (size_t i = 0; i < pe.size(); i++) {
+          dev = std::max(dev, std::abs(pe[i] - ah.eri[i]));
+          big = std::max(big, std::abs(ah.eri[i]));
+        }
+        big = std::max(big, ah.h_eff.cwiseAbs().maxCoeff());
+        if (dev > 1e-9 * big)
+          throw std::logic_error("CASSCF: the active Hamiltonian is not invariant under "
+                                 "m -> -m (deviation " + std::to_string(dev) + ").\n");
+      }
       std::vector<double> c;
       ci_.set_hamiltonian(trial_->hamiltonian());
       ci_.solve_ground(c);
       adopt(C, ci_.to_csf(c));
+    }
+
+    RDMs CASSCF::rdms(const std::vector<double> & L, const std::vector<double> & R) const {
+      RDMs r = ci_.rdms(L, R);
+      if (!mirror_.empty()) {
+        // eval(): written in place, the reflected element would be read
+        // after it had been overwritten.
+        r.D = (0.5 * (r.D + r.D(mirror_, mirror_))).eval();
+        const std::vector<double> pd = permuted(r.d, mirror_);
+        for (size_t i = 0; i < r.d.size(); i++) r.d[i] = 0.5 * (r.d[i] + pd[i]);
+      }
+      return r;
     }
 
     helfem::Matrix CASSCF::kappa(const double * x) const {
@@ -452,24 +518,46 @@ namespace helfem {
       // the virtuals made orthogonal to them: the rotations are exact
       // exponentials, so what drifts is roundoff, and a Loewdin over all
       // orbitals would be a dense eigensolve of the whole basis (4004
-      // orbitals for Cr2) at every step.
-      const Eigen::Index nocc = ninact_ + nact_, nvirt = C.cols() - nocc;
+      // orbitals for Cr2) at every step. Block by block, since the
+      // eigenvectors of an overlap this close to unity are arbitrary, and
+      // over all blocks at once they would mix them.
+      const Eigen::Index nocc = ninact_ + nact_;
       helfem::Matrix out = C;
-      const helfem::Matrix Co = C.leftCols(nocc);
-      Eigen::SelfAdjointEigenSolver<helfem::Matrix> es(Co.transpose() * S_ * Co);
-      out.leftCols(nocc) = Co * (es.eigenvectors()
-                                 * es.eigenvalues().array().rsqrt().matrix().asDiagonal()
-                                 * es.eigenvectors().transpose());
-      if (nvirt > 0) {
-        const helfem::Matrix SCo = S_ * out.leftCols(nocc);
-        out.rightCols(nvirt) -= out.leftCols(nocc) * (SCo.transpose() * C.rightCols(nvirt));
+      for (size_t k = 0; k < blocks_.size(); k++) {
+        const std::vector<Eigen::Index> & r = block_rows_[k];
+        std::vector<Eigen::Index> o, v;
+        for (Eigen::Index i : blocks_[k]) (i < nocc ? o : v).push_back(i);
+        if (o.empty())
+          continue;
+        const helfem::Matrix Sb = S_(r, r);
+        const helfem::Matrix Co = C(r, o);
+        Eigen::SelfAdjointEigenSolver<helfem::Matrix> es(Co.transpose() * Sb * Co);
+        const helfem::Matrix Oo = Co * (es.eigenvectors()
+                                        * es.eigenvalues().array().rsqrt().matrix().asDiagonal()
+                                        * es.eigenvectors().transpose());
+        out(r, o) = Oo;
+        if (!v.empty()) {
+          const helfem::Matrix Cv = C(r, v);
+          out(r, v) = Cv - Oo * ((Sb * Oo).transpose() * Cv);
+        }
       }
       return out;
     }
 
     helfem::Matrix CASSCF::rotated(const double * x) const {
-      // Every rotation has its lower index among the occupied orbitals.
-      return orthonormalized(trscf::apply_kappa(C_, kappa(x), ninact_ + nact_));
+      // Every rotation has its lower index among the occupied orbitals, and
+      // stays within one block; see blocks_.
+      const Eigen::Index nocc = ninact_ + nact_;
+      const helfem::Matrix K = kappa(x);
+      helfem::Matrix C = C_;
+      for (size_t k = 0; k < blocks_.size(); k++) {
+        const std::vector<Eigen::Index> & b = blocks_[k], & r = block_rows_[k];
+        const Eigen::Index m = (Eigen::Index) std::count_if(b.begin(), b.end(),
+                                                            [&](Eigen::Index i) { return i < nocc; });
+        if (m > 0)
+          C(r, b) = trscf::apply_kappa(C_(r, b), K(b, b), m);
+      }
+      return orthonormalized(C);
     }
 
     std::vector<double> CASSCF::ci_at(const double * x) const {
@@ -499,7 +587,7 @@ namespace helfem {
       if (trial_ && trial_->orbitals() == C)
         pt_ = std::move(trial_);
       else
-        pt_ = std::make_unique<CASPoint>(jk_, C_, ninact_, nact_);
+        pt_ = std::make_unique<CASPoint>(jk_, C_, ninact_, nact_, !mirror_.empty());
       trial_.reset();
       ci_.set_hamiltonian(pt_->hamiltonian());
       if (coupling_ == Coupling::TwoStep) {
@@ -518,7 +606,7 @@ namespace helfem {
       sigma_ = ci_.to_csf(s);
       if (nstates() == 1) {
         state_E_ = {E_};
-        rdm_ = ci_.rdms(c_, c_);
+        rdm_ = rdms(c_, c_);
       } else {
         // The weighted averages; sigma_ and ccsf_ stay those of the lowest
         // root, and only the Coupled parametrization, never averaged, reads
@@ -526,7 +614,7 @@ namespace helfem {
         E_ = average(state_E_);
         rdm_ = RDMs{helfem::Matrix::Zero(nact_, nact_), std::vector<double>()};
         for (size_t k = 0; k < nstates(); k++) {
-          const RDMs r = ci_.rdms(roots_[k], roots_[k]);
+          const RDMs r = rdms(roots_[k], roots_[k]);
           rdm_.D += weights_[k] * r.D;
           rdm_.d.resize(r.d.size(), 0.0);
           for (size_t i = 0; i < r.d.size(); i++) rdm_.d[i] += weights_[k] * r.d[i];
@@ -537,7 +625,7 @@ namespace helfem {
     }
 
     double CASSCF::energy(const std::vector<double> & x) {
-      trial_ = std::make_unique<CASPoint>(jk_, rotated(x.data()), ninact_, nact_);
+      trial_ = std::make_unique<CASPoint>(jk_, rotated(x.data()), ninact_, nact_, !mirror_.empty());
       const ActiveHamiltonian & ah = trial_->hamiltonian();
       if (coupling_ == Coupling::TwoStep) {
         std::vector<std::vector<double>> c;
@@ -585,7 +673,7 @@ namespace helfem {
       if (coupled) {
         t = project_out(std::vector<double>(x.begin() + nrot(), x.end()), ccsf_);
         tdet = ci_.to_det(t);
-        const RDMs a = ci_.rdms(tdet, c_), b = ci_.rdms(c_, tdet);
+        const RDMs a = rdms(tdet, c_), b = rdms(c_, tdet);
         Dt = a.D + b.D;
         dt.resize(a.d.size());
         for (size_t i = 0; i < dt.size(); i++) dt[i] = a.d[i] + b.d[i];
@@ -793,7 +881,37 @@ namespace helfem {
           printf("The energy is averaged over the %zu lowest roots.\n", req.weights.size());
         fflush(stdout);
       }
-      CASSCF cas(jk, S, ci, C, req.ninact, req.nact, label, shell, req.coupling, req.weights);
+      // The reflection m -> -m maps an M_L = 0 state onto itself; the image
+      // of an orbital is the copy of its shell with the opposite m. Only if
+      // EVERY orbital has one -- the virtuals too, which enter the response
+      // densities -- is every density the CASSCF builds mirror symmetric.
+      auto has_image = [&](Eigen::Index i) {
+        const int mi = block_m.at((size_t) label[(size_t) i]);
+        for (Eigen::Index j = 0; j < C.cols(); j++)
+          if (shell[(size_t) j] == shell[(size_t) i] && block_m.at((size_t) label[(size_t) j]) == -mi)
+            return true;
+        return false;
+      };
+      bool all_images = !block_m.empty();
+      for (Eigen::Index i = 0; i < C.cols() && all_images; i++) all_images = has_image(i);
+      std::vector<Eigen::Index> mirror;
+      if (all_images && req.ML == 0) {
+        for (int t = 0; t < req.nact && (int) mirror.size() == t; t++)
+          for (int u = 0; u < req.nact; u++)
+            if (shell[(size_t) (req.ninact + u)] == shell[(size_t) (req.ninact + t)]
+                && active_m[(size_t) u] == -active_m[(size_t) t]) {
+              mirror.push_back(u);
+              break;
+            }
+        if ((int) mirror.size() != req.nact)
+          mirror.clear();
+      }
+      if (req.options.verbosity >= 1 && !mirror.empty()) {
+        printf("The RDMs are symmetrized under m -> -m, which an M_L = 0 state has.\n");
+        fflush(stdout);
+      }
+      CASSCF cas(jk, S, ci, C, req.ninact, req.nact, label, shell, req.coupling, req.weights,
+                 mirror);
       const CASSCFResult res = cas.run(req.options);
       if (req.options.verbosity >= 1) {
         // Natural occupations per symmetry block. Active-active rotations

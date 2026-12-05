@@ -67,6 +67,14 @@ namespace helfem {
       /// them, so nothing else has to think about it.
       virtual helfem::Matrix exchange(const helfem::Matrix & P) const = 0;
 
+      /// exchange(P) for a P known to be symmetric under m -> -m: each
+      /// orbital it is built from has its image, with the same coefficients
+      /// on the -m functions, and the same weight. A geometry that can
+      /// exploit that should; this default does not.
+      virtual helfem::Matrix exchange_mirrored(const helfem::Matrix & P) const {
+        return exchange(P);
+      }
+
       /// One-electron Hamiltonian in the same AO basis.
       virtual const helfem::Matrix & hcore() const = 0;
     };
@@ -76,13 +84,16 @@ namespace helfem {
     /// The halving is the spin-vs-total density conversion -- `exchange` wants
     /// a spin density, and for a closed shell that is P/2. Keeping it here
     /// means the convention is stated once.
-    helfem::Matrix closed_shell_veff(const JKProvider & jk, const helfem::Matrix & P);
+    /// `mirrored` says P is symmetric under m -> -m; see exchange_mirrored.
+    helfem::Matrix closed_shell_veff(const JKProvider & jk, const helfem::Matrix & P,
+                                     bool mirrored = false);
 
     /// Inactive (doubly occupied) Fock matrix and core energy for the lowest
     /// `ninact` columns of C. F = h + veff[P], E = tr(P h) + tr(P veff)/2 with
     /// P = 2 sum_i C_i C_i^T -- the closed-shell RHF expressions.
     helfem::Matrix inactive_fock(const JKProvider & jk, const helfem::Matrix & C,
-                                 Eigen::Index ninact, double & E_inactive);
+                                 Eigen::Index ninact, double & E_inactive,
+                                 bool mirrored = false);
 
     /// Chemist-notation (tu|vw) over the columns of Ca, stored row-major as
     /// eri[((t*n + u)*n + v)*n + w] -- the layout the RDMs here are
@@ -130,8 +141,11 @@ namespace helfem {
     /// more than the integrals.
     class CASPoint {
      public:
+      /// `mirrored`: every density built here is symmetric under m -> -m,
+      /// because every orbital in C has its image and so does every RDM
+      /// passed in. Then each exchange build says so (exchange_mirrored).
       CASPoint(const JKProvider & jk, const helfem::Matrix & C,
-               Eigen::Index ninact, Eigen::Index nact);
+               Eigen::Index ninact, Eigen::Index nact, bool mirrored = false);
 
       const helfem::Matrix & orbitals() const { return C_; }
       const ActiveHamiltonian & hamiltonian() const { return ah_; }
@@ -167,6 +181,7 @@ namespace helfem {
       const JKProvider & jk_;
       helfem::Matrix C_;
       Eigen::Index ninact_, nact_;
+      bool mirrored_;
       /// h + veff of the inactive density, AO; C^T Vi C over occupied columns.
       helfem::Matrix Vi_, FIo_;
       /// L_[v*nact + w] = C^T J[C_v C_w^T] C_a.

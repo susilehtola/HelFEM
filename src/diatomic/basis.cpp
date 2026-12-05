@@ -1875,7 +1875,7 @@ namespace helfem {
         return Yp;
       }
 
-      helfem::Matrix TwoDBasis::exchange(const helfem::Matrix & P_in) const {
+      helfem::Matrix TwoDBasis::exchange(const helfem::Matrix & P_in, bool mirror_symmetric) const {
         if(!cd_B.size())
           throw std::logic_error("Primitive teis have not been computed!\n");
 
@@ -1922,7 +1922,7 @@ namespace helfem {
         // rotations tied between the +m and -m partners -- take the
         // shortcut too, while a pair density between them, which carries
         // dm != 0, does not.
-        bool mirror = absm_symmetric;
+        bool mirror = absm_symmetric || mirror_symmetric;
         if(!mirror) {
           // Symmetric to roundoff, which is set by the size of the density
           // as a whole: a block is a sum over orbitals that the +m and -m
