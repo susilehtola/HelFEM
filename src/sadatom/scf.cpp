@@ -835,6 +835,56 @@ namespace helfem {
         }
         result.Prad = Prad_tot;
 
+        // Exchange energy of each spin channel. Exchange separates exactly
+        // by spin, E_x[n_a, n_b] = E_x[n_a, 0] + E_x[0, n_b], so a channel's
+        // share is the functional evaluated with the other channel empty,
+        // plus that channel's exact exchange. A restricted result splits
+        // evenly. A combined exchange-correlation functional has no such
+        // split, so then nothing is printed but the reason.
+        if (opts.verbosity > 0 && (have_exx || opts.x_func > 0)) {
+          if (opts.x_func > 0 && !is_exchange(opts.x_func)) {
+            printf("\nNo exchange energy per spin: the functional also carries correlation.\n");
+          } else {
+            helfem::Cube Ps[2];
+            if (restricted) {
+              Ps[0] = divided_cube(result.Pl_a, 2.0);
+              Ps[1] = Ps[0];
+            } else {
+              Ps[0] = result.Pl_a;
+              Ps[1] = result.Pl_b;
+            }
+            const helfem::Cube Pzero(nblock, helfem::Matrix::Zero(Nrad, Nrad));
+            double Ex[2] = {0.0, 0.0};
+            for (int s = 0; s < 2; ++s) {
+              if (opts.x_func > 0) {
+                helfem::Cube Ha, Hb;
+                double E = 0.0, nel = 0.0;
+                grid.eval_Fxc(opts.x_func, opts.x_pars, 0, helfem::Vector(),
+                              divided_cube(Ps[s], angfac), Pzero, Ha, Hb, E, nel,
+                              false, opts.dftthr);
+                Ex[s] += E;
+              }
+              if (have_exx) {
+                helfem::Cube ang = Ps[s];
+                for (size_t l = 0; l < nblock; ++l) ang[l] /= (2 * l + 1);
+                if (kfrac != 0.0) {
+                  const helfem::Cube K = basis.exchange(ang);
+                  for (size_t l = 0; l < nblock; ++l)
+                    Ex[s] += 0.5 * kfrac * (K[l] * Ps[s][l]).trace();
+                }
+                if (kshort != 0.0) {
+                  const helfem::Cube K = basis.rs_exchange(ang);
+                  for (size_t l = 0; l < nblock; ++l)
+                    Ex[s] += 0.5 * kshort * (K[l] * Ps[s][l]).trace();
+                }
+              }
+            }
+            printf("\nExchange energy per spin: %.10f (alpha) + %.10f (beta) = %.10f\n",
+                   Ex[0], Ex[1], Ex[0] + Ex[1]);
+          }
+          fflush(stdout);
+        }
+
         // --save path: write basis-defining params + per-l AO density
         // cube(s) + per-l electron counts. Rebuilding a matching basis
         // needs (Z, lmax, bval); the density cube is used by --load.
