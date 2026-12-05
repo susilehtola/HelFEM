@@ -880,7 +880,7 @@ if(HELFEM_WITH_RECI)
         # how anyone with access to it already authenticates.
         FetchContent_Declare(reci
             GIT_REPOSITORY git@github.com:philipmnel/reci.git
-            GIT_TAG        909d2b25f91153b0e942ee6399be86408049fec9)
+            GIT_TAG        6d3867bed5f64494cb8766a4026933785dc11ef1)
         # The CI library with its eigensolvers, which is all a CASSCF
         # driver needs: no TREXIO, executables or tests.
         set(RECI_LIBRARY_ONLY ON)
