@@ -128,7 +128,7 @@ int main(int argc, char **argv) {
   parser.add<int>("somicro", 0, "second-order microiteration cap", false, 50);
   parser.add<int>("somaxhess", 0, "ceiling on Hessian-vector products per macroiteration; 0 for the default", false, 0);
   parser.add<double>("soredfac", 0, "second-order residual-reduction factor", false, 3e-1);
-  parser.add<std::string>("sosolver", 0, "second-order reduced-space solver: davidson or tcg", false, "davidson");
+  parser.add<std::string>("sosolver", 0, "second-order microiteration solver: davidson_ah, davidson_ls, jacobi-davidson_ah, jacobi-davidson_ls or tcg", false, "davidson_ah");
   parser.add<bool>("soprecond", 0, "use the exact occupation-block preconditioner", false, true);
   parser.add<bool>("fractionaloccupations", 0, "optimize fractional occupations in the second-order phase: the block fillings become parameters, and charge moves between degenerate shells; off keeps every orbital full or empty", false, false);
   parser.add<bool>("stabilityanalysis", 0, "run OpenTrustRegion's stability analysis when the second-order phase converges, and follow a negative Hessian eigenvalue if one is found", false, false);

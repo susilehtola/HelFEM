@@ -105,7 +105,7 @@ int main(int argc, char **argv) {
   parser.add<int>("somicro", 0, "maximum second-order microiterations", false, 50);
   parser.add<double>("soredfac", 0, "how far the second-order microiterations must reduce the residual before a step is accepted; a step whose subproblem misses this is rejected however good it is, so tightening it can stall an ill-conditioned case rather than sharpen it", false, 3e-1);
   parser.add<int>("somaxhess", 0, "ceiling on Hessian-vector products in one second-order solve; 0 uses somacro*somicro, which only a runaway step-rejection loop can reach", false, 0);
-  parser.add<std::string>("sosolver", 0, "second-order microiteration solver: davidson, jacobi-davidson or tcg", false, "davidson");
+  parser.add<std::string>("sosolver", 0, "second-order microiteration solver: davidson_ah, davidson_ls, jacobi-davidson_ah, jacobi-davidson_ls or tcg", false, "davidson_ah");
   parser.add<bool>("soprecond", 0, "precondition with the exactly built Hessian subspace; off falls back to OpenTrustRegion's diagonal, which is blind to the occupation coupling", false, true);
   parser.add<bool>("fractionaloccupations", 0, "optimize fractional occupations in the second-order phase: the block fillings become parameters, and charge moves between degenerate shells; off keeps every orbital full or empty", false, false);
   parser.add<bool>("stabilityanalysis", 0, "run OpenTrustRegion's stability analysis when the second-order phase converges, and follow a negative Hessian eigenvalue if one is found", false, false);
