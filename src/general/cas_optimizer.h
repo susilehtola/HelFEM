@@ -108,10 +108,17 @@ namespace helfem {
     };
 
     struct CASSCFResult {
+      /// The optimized energy: the weighted average over the states
       double energy = 0.0;
       double grad_rms = 0.0;
       size_t n_update = 0, n_objective = 0, n_hessian = 0;
+      /// Each state's weight, energy and <S^2> at the final orbitals
+      std::vector<double> weights, state_energies, state_spin2;
     };
+
+    /// Print the total energies of a CASSCF result: the optimized one on the
+    /// line the test harness reads, then each state's when there are several.
+    void print_total_energies(const CASSCFResult & res, double Enuc);
 
     /// CASSCF on OpenTrustRegion, in one of two parametrizations.
     ///
@@ -133,17 +140,26 @@ namespace helfem {
     ///                  RDMs between t and |0>;
     ///     c-kappa      2 P H' |0>, H' the one-index-transformed Hamiltonian;
     ///     c-c          2 P (H - E) P.
+    ///
+    /// State averaging, over the lowest roots with given weights, is
+    /// TwoStep only. The energy is the weighted average of the roots, each
+    /// root is variational, so the orbital gradient at the averaged RDMs is
+    /// exact, and the Hessian is again the orbital block at those RDMs.
+    /// The Coupled parametrization would need the rotations among the
+    /// averaged roots as well.
     enum class Coupling { TwoStep, Coupled };
 
     class CASSCF {
      public:
       /// C holds S-orthonormal orbitals in its columns, inactive first,
       /// then active, then virtual. The CI starts from the CASCI ground
-      /// state at C.
+      /// state at C. `weights`, one per state from the lowest root up,
+      /// average the energy over that many roots; they are normalized to
+      /// sum to one, and empty means the ground state alone.
       CASSCF(const JKProvider & jk, const helfem::Matrix & S, CASCI & ci,
              helfem::Matrix C, Eigen::Index ninact, Eigen::Index nact,
              const std::vector<int> & label = {}, const std::vector<int> & shell = {},
-             Coupling coupling = Coupling::TwoStep);
+             Coupling coupling = Coupling::TwoStep, std::vector<double> weights = {});
 
       CASSCFResult run(const CASSCFOptions & opt);
 
@@ -160,10 +176,12 @@ namespace helfem {
       std::vector<double> hessian_vector(const std::vector<double> & x);
 
       const helfem::Matrix & orbitals() const { return C_; }
-      /// The CI state in the determinant basis.
+      /// The CI state in the determinant basis (the lowest root).
       const std::vector<double> & ci_vector() const { return c_; }
-      /// The active-space one-particle density matrix at the current point.
+      /// The active-space one-particle density matrix at the current point,
+      /// averaged over the states.
       const helfem::Matrix & active_density() const { return rdm_.D; }
+      size_t nstates() const { return weights_.size(); }
 
      private:
       const JKProvider & jk_;
@@ -173,12 +191,18 @@ namespace helfem {
       Eigen::Index ninact_, nact_;
       std::vector<Rotation> pairs_;
       Coupling coupling_;
+      std::vector<double> weights_;
 
       /// State at the current point: energy, CI vector (determinants and
       /// CSFs), sigma of the state in CSFs, the integrals, RDMs and the
-      /// orbital gradient.
+      /// orbital gradient. With several states E_ and rdm_ are the weighted
+      /// averages, and the roots are kept in determinants.
       double E_ = 0.0;
       std::vector<double> c_, ccsf_, sigma_;
+      std::vector<double> state_E_;
+      std::vector<std::vector<double>> roots_;
+      /// The weighted average of the roots' energies.
+      double average(const std::vector<double> & E) const;
       /// The integrals at the current point, and at the last point whose
       /// energy was asked for, which is usually the next one adopted.
       std::unique_ptr<CASPoint> pt_, trial_;
@@ -210,6 +234,8 @@ namespace helfem {
       /// M_L of the target state, when the active orbitals have definite m
       int ML = 0;
       Coupling coupling = Coupling::Coupled;
+      /// One weight per averaged state; empty for the ground state alone
+      std::vector<double> weights;
       CASSCFOptions options;
     };
 

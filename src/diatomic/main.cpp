@@ -1137,8 +1137,7 @@ int main(int argc, char **argv) {
     const helfem::cas::CASSCFResult cres = helfem::cas::casscf_from_scf(
         jk, S, P_scf, cdsym, cSinvh, basis.sym_labels(csymm), basis.sym_m(csymm), Ntot,
         helfem::cas::request(parser, verbosity));
-    printf("CASSCF total energy %.10f\n", cres.energy + Enucr);
-    fflush(stdout);
+    helfem::cas::print_total_energies(cres, Enucr);
 #else
     throw std::logic_error("This HelFEM was built without reci, so --casact is "
                            "unavailable. Configure with -DHELFEM_WITH_RECI=ON.\n");

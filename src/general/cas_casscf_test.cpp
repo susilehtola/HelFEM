@@ -463,6 +463,52 @@ int main() {
           Ecan - Ecor > 1e-2 ? 1.0 : 0.0, 1.0, 0.0);
   }
 
+  printf("\n10 state-averaged CASSCF(2,3) over two singlet roots, weights 0.7 and 0.3\n");
+  {
+    // Unequal weights, so that a gradient taken at the wrong average, or at
+    // one root's RDMs, cannot pass.
+    const std::vector<double> w = {0.7, 0.3};
+    cas::CASCI ci(3, 1, 1);
+    cas::CASSCF cs(jk, S, ci, Ccore, 1, 3, {}, {}, cas::Coupling::TwoStep, w);
+
+    // Energy: the weighted sum of two roots of an independent CASCI.
+    cas::CASCI ci0(3, 1, 1);
+    ci0.set_hamiltonian(cas::active_hamiltonian(jk, Ccore, 1, 3));
+    std::vector<std::vector<double>> c;
+    const std::vector<double> E = ci0.solve(2, c);
+    const size_t n = cs.nparam();
+    check("energy is the weighted sum of the CASCI roots",
+          cs.energy(std::vector<double>(n, 0.0)), w[0] * E[0] + w[1] * E[1], 1e-10);
+
+    // Gradient: against the state-averaged energy with the CI re-solved.
+    const std::vector<double> x = direction(n, 0.4), g = cs.gradient();
+    auto Eat = [&](double t) {
+      std::vector<double> v(x);
+      for (double & e : v) e *= t;
+      return cs.energy(v);
+    };
+    const double h = 1e-3;
+    const double d1 = (Eat(h) - Eat(-h)) / (2 * h);
+    const double d2 = (Eat(0.5 * h) - Eat(-0.5 * h)) / h;
+    check("x . g (Richardson)", d2 + (d2 - d1) / 3.0, dot(x, g), 1e-9);
+
+    // A run converges, and the roots are the singlets they must be.
+    const cas::CASSCFResult r = cs.run(opt);
+    check("RMS gradient at the end", r.grad_rms, 0.0, opt.otr.conv_tol);
+    check("energy is the weighted average of the roots", r.energy,
+          w[0] * r.state_energies[0] + w[1] * r.state_energies[1], 1e-12);
+    for (size_t k = 0; k < 2; k++)
+      check("<S^2> of a singlet root", r.state_spin2[k], 0.0, 1e-10);
+
+    bool threw = false;
+    try {
+      cas::CASSCF bad(jk, S, ci, Ccore, 1, 3, {}, {}, cas::Coupling::Coupled, w);
+    } catch (const std::logic_error &) {
+      threw = true;
+    }
+    check("coupled state averaging is refused", threw ? 1.0 : 0.0, 1.0, 0.0);
+  }
+
   printf("\n%s\n", nfail ? "CASSCF TEST FAILED" : "CASSCF TEST PASSED");
   return nfail ? 1 : 0;
 }

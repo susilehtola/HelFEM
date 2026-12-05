@@ -110,6 +110,15 @@ namespace helfem {
       /// eigensolver in the CSF basis of the target spin.
       double solve_ground(std::vector<double> & civec) const;
 
+      /// The `nroots` lowest roots in the target spin, lowest first: their
+      /// energies (including E_inactive) and determinant-basis CI vectors.
+      std::vector<double> solve(int nroots, std::vector<std::vector<double>> & civecs) const;
+
+      /// <c|S^2|c> of a normalized determinant-basis vector. The CI is
+      /// solved in CSFs of one spin, so a root gives S(S+1) of the target
+      /// spin to roundoff, and anything else means a broken spin adaptation.
+      double spin2(const std::vector<double> & c) const;
+
       /// sigma = H c in the determinant basis, with E_inactive on the
       /// diagonal: the same H whose eigenvalue solve_ground returns.
       std::vector<double> sigma(const std::vector<double> & c) const;

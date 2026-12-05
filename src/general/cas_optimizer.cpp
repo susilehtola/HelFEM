@@ -412,9 +412,21 @@ namespace helfem {
     CASSCF::CASSCF(const JKProvider & jk, const helfem::Matrix & S, CASCI & ci,
                    helfem::Matrix C, Eigen::Index ninact, Eigen::Index nact,
                    const std::vector<int> & label, const std::vector<int> & shell,
-                   Coupling coupling)
+                   Coupling coupling, std::vector<double> weights)
         : jk_(jk), S_(S), ci_(ci), ninact_(ninact), nact_(nact),
-          pairs_(rotation_pairs(C.cols(), ninact, nact, label, shell)), coupling_(coupling) {
+          pairs_(rotation_pairs(C.cols(), ninact, nact, label, shell)), coupling_(coupling),
+          weights_(weights.empty() ? std::vector<double>{1.0} : std::move(weights)) {
+      double wsum = 0.0;
+      for (double w : weights_) {
+        if (!(w > 0.0))
+          throw std::invalid_argument("CASSCF: state weights must be positive");
+        wsum += w;
+      }
+      for (double & w : weights_) w /= wsum;
+      if (weights_.size() > 1 && coupling_ == Coupling::Coupled)
+        throw std::logic_error("CASSCF: state averaging is two-step only; the coupled "
+                               "parametrization has no rotations among the averaged "
+                               "roots.\n");
       // Both parametrizations start from the CASCI ground state at C.
       C = orthonormalized(C);
       trial_ = std::make_unique<CASPoint>(jk_, C, ninact_, nact_);
@@ -491,18 +503,35 @@ namespace helfem {
       trial_.reset();
       ci_.set_hamiltonian(pt_->hamiltonian());
       if (coupling_ == Coupling::TwoStep) {
-        E_ = ci_.solve_ground(c_);
+        state_E_ = ci_.solve((int) nstates(), roots_);
+        c_ = roots_[0];
         ccsf_ = ci_.to_csf(c_);
       } else {
         ccsf_ = ccsf;
         const double nrm = std::sqrt(dot(ccsf_, ccsf_));
         for (double & v : ccsf_) v /= nrm;
         c_ = ci_.to_det(ccsf_);
+        roots_ = {c_};
       }
       const std::vector<double> s = ci_.sigma(c_);
       E_ = dot(c_, s);
       sigma_ = ci_.to_csf(s);
-      rdm_ = ci_.rdms(c_, c_);
+      if (nstates() == 1) {
+        state_E_ = {E_};
+        rdm_ = ci_.rdms(c_, c_);
+      } else {
+        // The weighted averages; sigma_ and ccsf_ stay those of the lowest
+        // root, and only the Coupled parametrization, never averaged, reads
+        // them.
+        E_ = average(state_E_);
+        rdm_ = RDMs{helfem::Matrix::Zero(nact_, nact_), std::vector<double>()};
+        for (size_t k = 0; k < nstates(); k++) {
+          const RDMs r = ci_.rdms(roots_[k], roots_[k]);
+          rdm_.D += weights_[k] * r.D;
+          rdm_.d.resize(r.d.size(), 0.0);
+          for (size_t i = 0; i < r.d.size(); i++) rdm_.d[i] += weights_[k] * r.d[i];
+        }
+      }
       Fg_ = pt_->generalized_fock(rdm_.D, rdm_.d);
       g_ = 2.0 * square_antisymmetric(Fg_);
     }
@@ -511,11 +540,19 @@ namespace helfem {
       trial_ = std::make_unique<CASPoint>(jk_, rotated(x.data()), ninact_, nact_);
       const ActiveHamiltonian & ah = trial_->hamiltonian();
       if (coupling_ == Coupling::TwoStep) {
-        std::vector<double> c;
+        std::vector<std::vector<double>> c;
         ci_.set_hamiltonian(ah);
-        return ci_.solve_ground(c);
+        return average(ci_.solve((int) nstates(), c));
       }
       return expectation(ah, ci_at(x.data()));
+    }
+
+    double CASSCF::average(const std::vector<double> & E) const {
+      if (E.size() == 1)
+        return E[0];
+      double a = 0.0;
+      for (size_t k = 0; k < E.size(); k++) a += weights_[k] * E[k];
+      return a;
     }
 
     std::vector<double> CASSCF::gradient() const {
@@ -681,7 +718,28 @@ namespace helfem {
                res.energy, res.grad_rms, res.n_update, res.n_objective, res.n_hessian);
         fflush(stdout);
       }
+
+      res.weights = weights_;
+      res.state_energies = state_E_;
+      for (const std::vector<double> & c : roots_)
+        res.state_spin2.push_back(ci_.spin2(c));
+      if (opt.verbosity >= 1) {
+        printf("%s   weight        energy        <S^2>\n",
+               nstates() > 1 ? "State-averaged over:" : "The state:");
+        for (size_t k = 0; k < nstates(); k++)
+          printf("  root %2zu  %.6f  %.10f  %.6f\n", k, res.weights[k],
+                 res.state_energies[k], res.state_spin2[k]);
+        fflush(stdout);
+      }
       return res;
+    }
+
+    void print_total_energies(const CASSCFResult & res, double Enuc) {
+      printf("CASSCF total energy %.10f\n", res.energy + Enuc);
+      if (res.state_energies.size() > 1)
+        for (size_t k = 0; k < res.state_energies.size(); k++)
+          printf("CASSCF root %zu total energy %.10f\n", k, res.state_energies[k] + Enuc);
+      fflush(stdout);
     }
 
     CASSCFResult casscf_from_scf(const JKProvider & jk, const helfem::Matrix & S,
@@ -731,16 +789,19 @@ namespace helfem {
           printf("The CI is over every M_L: the blocks have no m.\n");
         else
           printf("The CI is in the M_L = %i sector.\n", req.ML);
+        if (req.weights.size() > 1)
+          printf("The energy is averaged over the %zu lowest roots.\n", req.weights.size());
         fflush(stdout);
       }
-      CASSCF cas(jk, S, ci, C, req.ninact, req.nact, label, shell, req.coupling);
+      CASSCF cas(jk, S, ci, C, req.ninact, req.nact, label, shell, req.coupling, req.weights);
       const CASSCFResult res = cas.run(req.options);
       if (req.options.verbosity >= 1) {
         // Natural occupations per symmetry block. Active-active rotations
         // are not parameters, so each active orbital keeps its block, and
         // D does not couple blocks.
         const helfem::Matrix & D = cas.active_density();
-        printf("Natural occupations of the active orbitals:\n");
+        printf("Natural occupations of the active orbitals%s:\n",
+               cas.nstates() > 1 ? ", averaged over the states" : "");
         std::vector<int> done;
         for (int t = 0; t < req.nact; t++) {
           const int lt = label[(size_t) (req.ninact + t)];

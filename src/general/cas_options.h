@@ -18,6 +18,10 @@
 #include "cmdline.h"
 #include "cas_optimizer.h"
 
+#include <sstream>
+#include <stdexcept>
+#include <string>
+
 namespace helfem {
   namespace cas {
 
@@ -31,6 +35,8 @@ namespace helfem {
       parser.add<int>("casM", 0, "CASSCF: spin multiplicity of the target state", false, 1);
       parser.add<int>("casML", 0, "CASSCF: M_L of the target state, whose sector the CI is solved in; 0 holds every atomic term and every Sigma state of a diatomic", false, 0);
       parser.add<bool>("cascoupled", 0, "CASSCF: optimize orbitals and CI coefficients together (else re-solve the CI at every orbital step)", false, true);
+      parser.add<int>("casnroots", 0, "CASSCF: average the energy over this many lowest roots of the CI (implies --cascoupled=0)", false, 1);
+      parser.add<std::string>("casweights", 0, "CASSCF: weights of the averaged roots, lowest first, normalized to sum to one; empty for equal weights", false, "");
       parser.add<double>("casconvthr", 0, "CASSCF: RMS gradient to converge to", false, 1e-6);
     }
 
@@ -41,6 +47,26 @@ namespace helfem {
       r.twoS = parser.get<int>("casM") - 1;
       r.ML = parser.get<int>("casML");
       r.coupling = parser.get<bool>("cascoupled") ? Coupling::Coupled : Coupling::TwoStep;
+
+      // State averaging: two-step unless coupled was asked for explicitly,
+      // which CASSCF then refuses rather than this quietly overriding it.
+      const int nroots = parser.get<int>("casnroots");
+      if (nroots < 1)
+        throw std::invalid_argument("--casnroots must be at least 1.\n");
+      if (nroots > 1 && !parser.exist("cascoupled"))
+        r.coupling = Coupling::TwoStep;
+      std::istringstream ws(parser.get<std::string>("casweights"));
+      for (double w; ws >> w;) r.weights.push_back(w);
+      if (!ws.eof())
+        throw std::invalid_argument("--casweights: could not read \""
+                                    + parser.get<std::string>("casweights") + "\".\n");
+      if (r.weights.empty() && nroots > 1)
+        r.weights.assign((size_t) nroots, 1.0);
+      if (r.weights.size() > 1 && r.weights.size() != (size_t) nroots)
+        throw std::invalid_argument("--casweights gives " + std::to_string(r.weights.size())
+                                    + " weights for " + std::to_string(nroots) + " roots.\n");
+      if (r.weights.size() == 1 && nroots == 1)
+        r.weights.clear();
       r.options.otr.conv_tol = parser.get<double>("casconvthr");
       r.options.otr.n_macro = parser.get<int>("somacro");
       r.options.otr.n_micro = parser.get<int>("somicro");

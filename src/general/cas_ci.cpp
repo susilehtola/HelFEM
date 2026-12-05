@@ -192,22 +192,49 @@ namespace helfem {
       return s;
     }
 
-    double CASCI::solve_ground(std::vector<double> & civec) const {
+    std::vector<double> CASCI::solve(int nroots, std::vector<std::vector<double>> & civecs) const {
       impl_->builder();  // throws before the Hamiltonian is installed
+      if (nroots < 1 || (size_t) nroots > ncsf())
+        throw std::invalid_argument("CASCI: asked for " + std::to_string(nroots)
+                                    + " roots of a space of " + std::to_string(ncsf())
+                                    + " CSFs");
       // reci's solver, with its own guess, preconditioner and eigensolver;
       // the CI problem is solved there and nowhere here.
-      const CISolveResult r = impl_->solver.solve(1);
-      if (!r.converged || r.energies.empty())
+      const CISolveResult r = impl_->solver.solve(nroots);
+      if (!r.converged || r.energies.size() != (size_t) nroots)
         throw std::runtime_error("CASCI: reci's CI solver did not converge");
 
-      civec = to_det(r.csf_vectors);
-      const double nrm = std::sqrt(std::inner_product(civec.begin(), civec.end(), civec.begin(), 0.0));
-      for (double & x : civec) x /= nrm;
-      const std::vector<double> sg = sigma(civec);
-      const double E = std::inner_product(civec.begin(), civec.end(), sg.begin(), 0.0);
-      if (std::abs(E - r.energies[0]) > 1e-8 * std::max(1.0, std::abs(E)))
-        throw std::logic_error("CASCI: reci's eigenvector does not reproduce its eigenvalue");
+      // The roots come as the columns of a column-major ncsf x nroots block.
+      const size_t n = ncsf();
+      std::vector<double> E(nroots);
+      civecs.resize(nroots);
+      for (int k = 0; k < nroots; k++) {
+        std::vector<double> & c = civecs[k];
+        c = to_det(std::vector<double>(r.csf_vectors.begin() + k * n,
+                                       r.csf_vectors.begin() + (k + 1) * n));
+        const double nrm = std::sqrt(std::inner_product(c.begin(), c.end(), c.begin(), 0.0));
+        for (double & x : c) x /= nrm;
+        const std::vector<double> sg = sigma(c);
+        E[k] = std::inner_product(c.begin(), c.end(), sg.begin(), 0.0);
+        if (std::abs(E[k] - r.energies[k]) > 1e-8 * std::max(1.0, std::abs(E[k])))
+          throw std::logic_error("CASCI: reci's eigenvector does not reproduce its eigenvalue");
+      }
       return E;
+    }
+
+    double CASCI::solve_ground(std::vector<double> & civec) const {
+      std::vector<std::vector<double>> c;
+      const double E = solve(1, c)[0];
+      civec = std::move(c[0]);
+      return E;
+    }
+
+    double CASCI::spin2(const std::vector<double> & c) const {
+      const auto & sb = impl_->builder();
+      if (c.size() != ndet())
+        throw std::invalid_argument("CASCI::spin2: vector length is not ndet");
+      std::vector<double> l(c), r(c);
+      return sb.compute_spin2(std::span(l), std::span(r));
     }
 
     std::vector<double> CASCI::to_det(const std::vector<double> & csf) const {
