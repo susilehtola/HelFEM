@@ -1760,6 +1760,11 @@ namespace helfem {
         // dm != 0, does not.
         bool mirror = absm_symmetric;
         if(!mirror) {
+          // Symmetric to roundoff, which is set by the size of the density
+          // as a whole: a block is a sum over orbitals that the +m and -m
+          // images accumulate in different orders, so its own maximum can
+          // be far below the terms it was summed from.
+          const double Ptol = 10*DBL_EPSILON*P.cwiseAbs().maxCoeff();
           mirror = true;
           for(int dm=-2*mabs;dm<=2*mabs && mirror;dm++)
             if(dm != 0 && !pairs_by_dm[dm+dmoff].empty())
@@ -1770,7 +1775,7 @@ namespace helfem {
             const size_t im = mirror_ang[iang], lm = mirror_ang[lang];
             if(im == Nang || lm == Nang ||
                (P.block(iang*Nrad,lang*Nrad,Nrad,Nrad) - P.block(im*Nrad,lm*Nrad,Nrad,Nrad)).cwiseAbs().maxCoeff()
-               > 10*DBL_EPSILON*std::max(1.0, P.block(iang*Nrad,lang*Nrad,Nrad,Nrad).cwiseAbs().maxCoeff()))
+               > Ptol)
               mirror = false;
           }
         }
