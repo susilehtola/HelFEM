@@ -656,7 +656,7 @@ namespace helfem {
 
       otr::Settings s = opt.otr;
       s.verbose = (opt.verbosity >= 1) ? std::max(3, opt.verbosity) : 0;
-      otr::solve(n, cb, s);
+      const otr::Report rep = otr::solve(n, cb, s);
 
       const std::vector<double> g = gradient();
       double g2 = 0.0;
@@ -668,9 +668,11 @@ namespace helfem {
       // check covers the CI coefficients too: a negative curvature there
       // would mean the CI vector is not the lowest root at these orbitals.
       // It cannot see other minima, only whether this one is one.
-      if (s.stability && res.grad_rms <= s.conv_tol && opt.verbosity >= 1) {
-        printf("Stability analysis: no negative Hessian eigenvalue among the "
-               "%i parameters, so this is a minimum within the symmetry blocks.\n", n);
+      if (rep.stability_checked && res.grad_rms <= s.conv_tol && opt.verbosity >= 1) {
+        printf("Stability analysis: the lowest Hessian eigenvalue among the "
+               "%i parameters is %.3e, so this is a minimum within the "
+               "symmetry blocks%s.\n", n, rep.min_eigval,
+               rep.min_eigval < 0.0 ? " to within the stability threshold" : "");
         fflush(stdout);
       }
       if (opt.verbosity >= 1) {
