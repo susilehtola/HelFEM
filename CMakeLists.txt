@@ -824,7 +824,7 @@ if(HELFEM_OPENTRUSTREGION)
             set(OpenTrustRegion_BUILD_TESTING OFF CACHE INTERNAL "")
             FetchContent_Declare(OpenTrustRegion
                 GIT_REPOSITORY https://github.com/eriksen-lab/opentrustregion.git
-                GIT_TAG        v2.0.0)
+                GIT_TAG        v3.0.1)
             helfem_fetch_privately(OpenTrustRegion)
             # OpenTrustRegion's targets are configured by the call above, so the
             # integer width is already baked into them; restoring the cache now

@@ -112,8 +112,8 @@ namespace helfem {
         /// OpenTrustRegion's residual-reduction factor. Its own default
         /// (1e-3) discards good steps; see helfem::trscf.
         double soredfac = 3e-1;
-        /// Reduced-space solver: "davidson" or "tcg"
-        std::string sosolver = "davidson";
+        /// Microiteration solver, see otr::Settings::subsystem_solver
+        std::string sosolver = "davidson_ah";
         /// Use the exact occupation-block preconditioner
         bool soprecond = true;
         /// Optimize fractional occupations in the second-order phase

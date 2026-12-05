@@ -1236,7 +1236,9 @@ namespace helfem {
         kink_stop_ = false;
         for (int attempt = 0;; attempt++) {
           try {
-            otr::solve((int)nparam_, cb, otrset);
+            const otr::Report rep = otr::solve((int)nparam_, cb, otrset);
+            stats_.stability_checked = rep.stability_checked;
+            stats_.min_eigval = rep.min_eigval;
             break;
           } catch (std::exception &e) {
             // A spent budget or a stop at a kink comes back as a callback
@@ -1389,10 +1391,14 @@ namespace helfem {
       stats_.converged = (stats_.grad_rms <= opts.otr.conv_tol);
       // OpenTrustRegion is silent about a stable point and reports only an
       // unstable one (which it then follows downhill), so say it here.
-      if (stats_.converged && opts.otr.stability && opts.verbosity >= 1) {
-        printf("\nStability analysis: no negative Hessian eigenvalue among the "
-               "%i parameters, so this is a minimum within the symmetry "
-               "blocks.\n", (int)nparam_);
+      if (stats_.converged && stats_.stability_checked && opts.verbosity >= 1) {
+        // A slightly negative eigenvalue passes: OpenTrustRegion does not
+        // distinguish it from the noise of the DFT integration grid.
+        printf("\nStability analysis: the lowest Hessian eigenvalue among the "
+               "%i parameters is %.3e, so this is a minimum within the "
+               "symmetry blocks%s.\n", (int)nparam_, stats_.min_eigval,
+               stats_.min_eigval < 0.0 ? " to within the stability threshold"
+                                       : "");
         fflush(stdout);
       }
 

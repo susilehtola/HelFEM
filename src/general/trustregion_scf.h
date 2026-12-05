@@ -198,6 +198,10 @@ namespace helfem {
       size_t n_hessian = 0;
       /// Number of Fock-response builds (batched, so <= n_hessian)
       size_t n_response = 0;
+      /// Did OpenTrustRegion's stability check run on the last solve, and
+      /// what lowest Hessian eigenvalue did it find?
+      bool stability_checked = false;
+      double min_eigval = 0.0;
     };
 
     class Optimizer {

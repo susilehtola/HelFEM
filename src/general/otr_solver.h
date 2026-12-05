@@ -35,13 +35,8 @@ namespace helfem {
   /// Every kappa the library hands out is relative to whatever `update` last
   /// installed, never to the starting point, so the caller never has to
   /// accumulate steps itself.
-  ///
-  /// The C interface passes bare function pointers with no user-data slot,
-  /// so the callbacks are bridged through file-scope state. Only one solve
-  /// can therefore be in flight at a time; solve() throws rather than
-  /// corrupting a running one.
   namespace otr {
-    /// The three callbacks the solver drives. Each returns false to signal
+    /// The callbacks the solver drives. Each returns false to signal
     /// failure, which aborts the solve with an exception.
     struct Callbacks {
       /// Apply the step, adopt it, and evaluate. grad and h_diag are
@@ -53,10 +48,11 @@ namespace helfem {
       std::function<bool(const double *kappa, double &func)> objective;
       /// Hessian-vector product at the current reference: hx = H x.
       std::function<bool(const double *x, double *hx)> hessian_vector;
-      /// Optional extra convergence criterion, checked once per
+      /// Optional extra stopping criterion, checked once per
       /// macroiteration: returning true stops the solve. Used to bail out
       /// when the parametrization itself has gone stale, which no
-      /// gradient threshold can detect.
+      /// gradient threshold can detect. It is added to the RMS-gradient
+      /// criterion, not substituted for it.
       std::function<bool(bool &stop)> converged;
       /// Optional preconditioner: out = (M - mu)^-1 r at level shift mu.
       /// Left empty, the library falls back to its own
@@ -65,8 +61,9 @@ namespace helfem {
       std::function<bool(const double *r, double mu, double *out)> precondition;
     };
 
-    /// Solver settings. The defaults here are OpenTrustRegion's own, except
-    /// where noted; anything left at the library default is not touched.
+    /// Solver settings. Every field is passed to the library, so these
+    /// are HelFEM's defaults; where they differ from OpenTrustRegion's own,
+    /// the comment says why.
     struct Settings {
       /// Convergence threshold on the RMS gradient
       double conv_tol = 1e-5;
@@ -77,6 +74,7 @@ namespace helfem {
       /// Maximum number of microiterations
       int n_micro = 50;
       /// Number of random trial vectors seeding the microiterations
+      /// (library default 0)
       int n_random_trial_vectors = 1;
       /// How far the microiterations must reduce the residual before the
       /// trust-region step counts as solved, far from and near a solution.
@@ -89,16 +87,38 @@ namespace helfem {
       /// throws away good steps until it stalls.
       double global_red_factor = 3e-1;
       double local_red_factor = 3e-2;
-      /// Microiteration solver: "davidson", "jacobi-davidson" or "tcg"
-      std::string subsystem_solver = "davidson";
+      /// Microiteration solver: "davidson_ah", "davidson_ls",
+      /// "jacobi-davidson_ah", "jacobi-davidson_ls" or "tcg". The
+      /// OpenTrustRegion 2 names "davidson" and "jacobi-davidson" are
+      /// accepted for the augmented-Hessian variants they were.
+      std::string subsystem_solver = "davidson_ah";
+      /// Perturb the gradient by a small random vector before every
+      /// subproblem, so that a step can leave a symmetry subspace of the
+      /// starting point
+      bool grad_noise = false;
       /// Line search after every macroiteration
       bool line_search = false;
       /// Stability check on convergence
       bool stability = false;
-      /// Output detail, 0 silent
+      /// Output detail, 0 silent, 4 debugging (library default 0)
       int verbose = 3;
       /// Seed for the random trial vectors
       int seed = 42;
+    };
+
+    /// What the library reports about a finished solve.
+    struct Report {
+      int macro_iterations = 0;
+      int n_update = 0;
+      int n_objective = 0;
+      /// Hessian-vector products, the stability check's included
+      int n_hessian = 0;
+      /// The objective could no longer resolve the change of a step
+      bool max_precision_reached = false;
+      /// Did a stability check run, and what was the lowest Hessian
+      /// eigenvalue it found?
+      bool stability_checked = false;
+      double min_eigval = 0.0;
     };
 
     /// Was HelFEM built against OpenTrustRegion?
@@ -107,7 +127,12 @@ namespace helfem {
     /// Run the trust-region solver over n_param parameters. Throws if the
     /// library is absent, if a callback failed, or if the solver reported
     /// an error (including non-convergence).
-    void solve(int n_param, const Callbacks &cb, const Settings &settings);
+    ///
+    /// Any step that rotates by more than pi/4 in a single parameter is
+    /// rejected without evaluating it: beyond that the step is no longer
+    /// a small rotation, and the quadratic model it came from says nothing
+    /// about where it lands.
+    Report solve(int n_param, const Callbacks &cb, const Settings &settings);
   } // namespace otr
 } // namespace helfem
 
