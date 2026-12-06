@@ -38,6 +38,8 @@
 #include "../general/scf_driver_common.h"
 #include "../general/trustregion_scf.h"
 #include "../general/otr_solver.h"
+#include "../general/cas_options.h"
+#include "cas_engine.h"
 #include "../general/timer.h"
 #include "../general/checkpoint.h"
 #include "../general/eigen_io.h"
@@ -133,6 +135,7 @@ int main(int argc, char **argv) {
   parser.add<bool>("fractionaloccupations", 0, "optimize fractional occupations in the second-order phase: the block fillings become parameters, and charge moves between degenerate shells; off keeps every orbital full or empty", false, false);
   parser.add<bool>("stabilityanalysis", 0, "run OpenTrustRegion's stability analysis when the second-order phase converges, and follow a negative Hessian eigenvalue if one is found", false, false);
   parser.add<double>("sotest", 0, "instead of optimizing, check the analytic gradient and Hessian against finite differences with this step size", false, 0.0);
+  helfem::cas::add_options(parser);
 
   parser.parse_check(argc, argv);
 
@@ -351,7 +354,9 @@ int main(int argc, char **argv) {
   // --symmetry=3 makes every density +-m symmetric by construction, so
   // exchange() may build only the m >= 0 output blocks and mirror.
   basis.set_absm_symmetric(symm == 3);
-  basis.compute_tei(have_exx);
+  const int casact = parser.get<int>("casact");
+  // A CAS wave function needs exchange whatever the SCF functional is.
+  basis.compute_tei(have_exx || casact > 0);
 
   const double Enucr = Z1 * Z2 / Rbond;
 
@@ -889,13 +894,16 @@ int main(int argc, char **argv) {
       const helfem::Matrix P_total = Pa_new + Pb_new;
       for (size_t k = 0; k < nsym; ++k)
         seed_dev_a = std::max(seed_dev_a, helfem::scf_driver::fill_block_from_density(
-            k, loaded_orbs, loaded_occs, P_total, S, dsym[k], Sinvh[k], max_occ_restr));
+            k, loaded_orbs, loaded_occs, P_total, S, dsym[k], Sinvh[k], max_occ_restr,
+            block_degeneracy[k]));
     } else {
       for (size_t k = 0; k < nsym; ++k) {
         seed_dev_a = std::max(seed_dev_a, helfem::scf_driver::fill_block_from_density(
-            k, loaded_orbs, loaded_occs, Pa_new, S, dsym[k], Sinvh[k], max_occ_open));
+            k, loaded_orbs, loaded_occs, Pa_new, S, dsym[k], Sinvh[k], max_occ_open,
+            block_degeneracy[k]));
         seed_dev_b = std::max(seed_dev_b, helfem::scf_driver::fill_block_from_density(
-            nsym + k, loaded_orbs, loaded_occs, Pb_new, S, dsym[k], Sinvh[k], max_occ_open));
+            nsym + k, loaded_orbs, loaded_occs, Pb_new, S, dsym[k], Sinvh[k], max_occ_open,
+            block_degeneracy[k]));
       }
     }
     if (restricted) {
@@ -1072,7 +1080,7 @@ int main(int argc, char **argv) {
     const auto final_occs = scfsolver.get_orbital_occupations();
     helfem::Matrix Pa_final, Pb_final;
     std::tie(Pa_final, Pb_final) = helfem::scf_driver::assemble_final_density<OOO_Real>(
-        Nbf, restricted, dsym, Sinvh, final_orbs, final_occs);
+        Nbf, restricted, dsym, Sinvh, final_orbs, final_occs, dmirror);
     // Densities written straight through the checkpoint's helfem::Matrix overloads.
     savechk.write("Pa", Pa_final);
     savechk.write("Pb", Pb_final);
@@ -1082,7 +1090,7 @@ int main(int argc, char **argv) {
     helfem::Vector occa_final, occb_final;
     helfem::scf_driver::assemble_final_orbitals<OOO_Real>(
         Nbf, restricted, dsym, Sinvh, final_orbs, final_occs,
-        Ca_final, occa_final, Cb_final, occb_final);
+        Ca_final, occa_final, Cb_final, occb_final, dmirror);
     savechk.write("Ca", Ca_final);
     savechk.write("Cb", Cb_final);
     savechk.write("occa", occa_final);
@@ -1095,6 +1103,72 @@ int main(int argc, char **argv) {
     savechk.write("Z2", Z2);
     if (verbosity >= 1)
       printf("Saved results to %s\n", savefile.c_str());
+  }
+
+  if (casact > 0) {
+#ifdef HELFEM_HAVE_RECI
+    // After --save, so that a CASSCF that fails or is killed still leaves
+    // the SCF to restart from.
+    // Start from the SCF density, whatever produced it; the accumulation
+    // is the SCF's own, so a --symmetry=3 mirror block contributes both
+    // of its m partners.
+    helfem::Matrix P_scf = helfem::Matrix::Zero(Nbf, Nbf);
+    {
+      const auto orbs = scfsolver.get_orbitals();
+      const auto occs = scfsolver.get_orbital_occupations();
+      for (size_t b = 0; b < orbs.size(); b++)
+        accumulate_density(P_scf, b % nsym, orbs[b], occs[b]);
+    }
+    // The CAS itself needs one block per spatial orbital, i.e. signed m:
+    // a --symmetry=3 block stands for two orbitals the CI must be free to
+    // occupy differently. Their equivalence is kept by tying the +m and -m
+    // rotations instead (see cas::canonical_orbitals), and for M_L = 0 by
+    // symmetrizing the RDMs, whatever symmetry the SCF was run in: the
+    // exact solution has it, and imposing it keeps every density the CAS
+    // builds m-mirror symmetric, which exchange() detects and exploits.
+    // A homonuclear molecule without an electric field (a magnetic one
+    // along the axis keeps it) has inversion symmetry as
+    // well, and the basis functions definite parity, so the blocks are then
+    // per (m, parity): orbital parity stays exact, and the CI is solved in
+    // one parity (--casparity), half the determinants of the M_L sector.
+    const int csymm = (Z1 == Z2 && Ez == 0.0 && Qzz == 0.0) ? 2 : 1;
+    const std::vector<std::vector<Eigen::Index>> cdsym =
+        (csymm == symm) ? dsym : basis.sym_idx(csymm);
+    const std::vector<helfem::Matrix> cSinvh =
+        (csymm == symm) ? Sinvh : helfem::scf_driver::build_per_block_Sinvh(S, cdsym);
+    basis.set_absm_symmetric(false);
+    // A field along the axis keeps M_L, and the magnetic one splits into
+    // a diamagnetic part, even in Bz, and a paramagnetic part, odd in Bz,
+    // which within each m block is exactly -(Bz/2) m S (cas_diatomic_test
+    // checks this). In the CI's M_L sector the paramagnetic part is
+    // therefore the constant -(Bz/2) M_L whatever the orbitals, and the
+    // spin Zeeman term the constant -(Bz/2)(nalpha - nbeta) = -(Bz/2) 2S at
+    // the CI's M_S = S. Only the diamagnetic part goes into the one-electron
+    // operator: with the paramagnetic one in it too, the +m and -m blocks
+    // would no longer be equivalent, and the CAS would silently lose the
+    // +m/-m images it ties and the reflection it imposes.
+    const helfem::Matrix Vdia = have_bfield
+        ? helfem::Matrix(0.5 * (Vmag + basis.Bz_field(-Bz)))
+        : helfem::Matrix::Zero(Nbf, Nbf);
+    const helfem::diatomic::basis::DiatomicCASEngine jk(basis, T + Vnuc + Vel + Vdia);
+    helfem::cas::KokkosScope kokkos;
+    const helfem::cas::CASRequest creq = helfem::cas::request(parser, verbosity);
+    const double Ezeeman = -0.5 * Bz * (creq.ML + creq.twoS);
+    const double Efield = (have_efield ? Enucfield : 0.0) + Ezeeman;
+    if (have_efield || have_bfield) {
+      printf("Field constants added to the CASSCF energy: nuclear-field %.10f, "
+             "Zeeman -(Bz/2)(M_L + 2 M_S) %.10f\n",
+             have_efield ? Enucfield : 0.0, Ezeeman);
+      fflush(stdout);
+    }
+    const helfem::cas::CASSCFResult cres = helfem::cas::casscf_from_scf(
+        jk, S, P_scf, cdsym, cSinvh, basis.sym_labels(csymm), basis.sym_m(csymm),
+        basis.sym_parity(csymm), Ntot, creq);
+    helfem::cas::print_total_energies(cres, Enucr + Efield);
+#else
+    throw std::logic_error("This HelFEM was built without reci, so --casact is "
+                           "unavailable. Configure with -DHELFEM_WITH_RECI=ON.\n");
+#endif
   }
 
   return 0;
