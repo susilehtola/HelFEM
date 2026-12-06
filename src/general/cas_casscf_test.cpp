@@ -509,6 +509,120 @@ int main() {
     check("coupled state averaging is refused", threw ? 1.0 : 0.0, 1.0, 0.0);
   }
 
+  printf("\n11 a parallel B field: Be 1s2 2p+1^2 at M_L = 2, CAS(2,2) over 2p+-1\n");
+  {
+    // As atomic/main.cpp sets it up: the diamagnetic part of the field in
+    // the one-electron operator, per-m blocks, +m and -m tied. The tied
+    // derivatives must agree with the energy, and the Hessian be symmetric.
+    const double B = 0.5;
+    Eigen::VectorXi lval1, mval1;
+    atomic::basis::angular_basis(2, 1, lval1, mval1);
+    atomic::basis::TwoDBasis basis1(Z, modelpotential::POINT_NUCLEUS, 0.0, poly,
+                                    false, 5 * poly->nbf(), bval, lval1, mval1,
+                                    0, 0, 0.0);
+    basis1.compute_tei(true);
+    const helfem::Matrix Vdia = 0.5 * (basis1.Bz_field(B) + basis1.Bz_field(-B));
+    atomic::basis::AtomicCASEngine jk1(basis1, basis1.kinetic() + basis1.nuclear() + Vdia);
+    const helfem::Matrix S1 = basis1.overlap();
+    const std::vector<std::vector<Eigen::Index>> dsym = basis1.sym_idx(1);
+    const std::vector<int> bm = basis1.sym_m(1);
+    std::vector<helfem::Matrix> Sinvh;
+    for (const auto & idx : dsym) Sinvh.push_back(scf::form_Sinvh(helfem::Matrix(S1(idx, idx)), false));
+
+    helfem::Matrix C0;
+    helfem::Vector e;
+    std::vector<int> label0, shell0;
+    const helfem::Matrix P0 = helfem::Matrix::Zero(S1.rows(), S1.cols());
+    cas::canonical_orbitals(jk1, S1, P0, dsym, Sinvh, C0, e, label0, shell0);
+    // 1s inactive; active the lowest m = +1 orbital and its m = -1 copy,
+    // the empty -1 first: the image a tied parameter is represented by.
+    Eigen::Index i1s = -1, ip = -1, im = -1;
+    for (Eigen::Index i = 0; i < C0.cols(); i++) {
+      const int m = bm[(size_t) label0[(size_t) i]];
+      if (m == 0 && i1s < 0) i1s = i;
+      if (m == 1 && ip < 0) ip = i;
+    }
+    for (Eigen::Index i = 0; i < C0.cols(); i++)
+      if (shell0[(size_t) i] == shell0[(size_t) ip] && bm[(size_t) label0[(size_t) i]] == -1) im = i;
+    std::vector<Eigen::Index> order = {i1s, im, ip};
+    for (Eigen::Index i = 0; i < C0.cols(); i++)
+      if (i != i1s && i != ip && i != im) order.push_back(i);
+    helfem::Matrix C(C0.rows(), C0.cols());
+    std::vector<int> label, shell;
+    for (size_t k = 0; k < order.size(); k++) {
+      C.col((Eigen::Index) k) = C0.col(order[k]);
+      label.push_back(label0[(size_t) order[k]]);
+      shell.push_back(shell0[(size_t) order[k]]);
+    }
+
+    cas::CASCI ci(2, 1, 1, {-1, 1}, 2);
+    cas::CASSCF cs(jk1, S1, ci, C, 1, 2, label, shell, cas::Coupling::Coupled);
+    const size_t n = cs.nparam();
+    printf("  %zu tied rotations, %zu CI coefficients\n", cs.nrot(), n - cs.nrot());
+    const std::vector<double> x = direction(n, 0.9), y = direction(n, 1.4);
+    const std::vector<double> g = cs.gradient(), Hx = cs.hessian_vector(x),
+                              Hy = cs.hessian_vector(y);
+    auto Eat = [&](double s1, double s2) {
+      std::vector<double> v(n);
+      for (size_t i = 0; i < n; i++) v[i] = s1 * x[i] + s2 * y[i];
+      return cs.energy(v);
+    };
+    const double h = 1e-3;
+    const double d1 = (Eat(h, 0) - Eat(-h, 0)) / (2 * h);
+    const double d2 = (Eat(0.5 * h, 0) - Eat(-0.5 * h, 0)) / h;
+    check("x . g (Richardson)", d2 + (d2 - d1) / 3.0, dot(x, g), 1e-9);
+    auto fxy = [&](double t) {
+      return (Eat(t, t) - Eat(t, -t) - Eat(-t, t) + Eat(-t, -t)) / (4 * t * t);
+    };
+    auto fxx = [&](double t) { return (Eat(t, 0) - 2 * Eat(0, 0) + Eat(-t, 0)) / (t * t); };
+    const double hh = 2e-3;
+    const double rxy = fxy(0.5 * hh) + (fxy(0.5 * hh) - fxy(hh)) / 3.0;
+    const double rxx = fxx(0.5 * hh) + (fxx(0.5 * hh) - fxx(hh)) / 3.0;
+    check("y . H x (Richardson)", dot(y, Hx), rxy, 1e-7 * std::max(1.0, std::abs(rxy)));
+    check("x . H x (Richardson)", dot(x, Hx), rxx, 1e-7 * std::max(1.0, std::abs(rxx)));
+    check("Hessian symmetric: y . H x == x . H y", dot(y, Hx), dot(x, Hy), 1e-10);
+    // The preconditioner's diagonal against the true one. It is a Fock-
+    // matrix estimate, not exact, but summed over the images it must have
+    // the right size: taken from the empty image alone it was the 1e-4
+    // floor against a true curvature of up to 1e6, and the optimizer
+    // crawled.
+    {
+      const std::vector<double> hd = cs.hessian_diagonal();
+      double lo = 1e300, hi = 0.0;
+      for (size_t k = 0; k < cs.nrot(); k++) {
+        std::vector<double> ek(n, 0.0);
+        ek[k] = 1.0;
+        const double Hkk = cs.hessian_vector(ek)[k];
+        if (Hkk > 1.0) {
+          lo = std::min(lo, hd[k] / Hkk);
+          hi = std::max(hi, hd[k] / Hkk);
+        }
+      }
+      printf("  preconditioner diagonal / true diagonal: %.3f .. %.3f\n", lo, hi);
+      check("preconditioner diagonal within 3x of the true one", lo > 1.0 / 3.0 && hi < 3.0 ? 1.0 : 0.0, 1.0, 0.0);
+    }
+
+    const cas::CASSCFResult r = cs.run(opt);
+    check("RMS gradient at the end", r.grad_rms, 0.0, opt.otr.conv_tol);
+
+    // A restart at the minimum: OpenTrustRegion runs its stability check
+    // straight away, which is where the driver's near-converged starts got
+    // stuck.
+    cas::CASCI ci2(2, 1, 1, {-1, 1}, 2);
+    cas::CASSCF again(jk1, S1, ci2, cs.orbitals(), 1, 2, label, shell, cas::Coupling::Coupled);
+    cas::CASSCFOptions sopt = opt;
+    sopt.otr.stability = true;
+    bool ok = true;
+    try {
+      const cas::CASSCFResult r2 = again.run(sopt);
+      check("restart at the minimum stays there", r2.energy, r.energy, 1e-10);
+    } catch (const std::exception & ex) {
+      printf("  restart threw: %s", ex.what());
+      ok = false;
+    }
+    check("restart at the minimum passes the stability check", ok ? 1.0 : 0.0, 1.0, 0.0);
+  }
+
   printf("\n%s\n", nfail ? "CASSCF TEST FAILED" : "CASSCF TEST PASSED");
   return nfail ? 1 : 0;
 }

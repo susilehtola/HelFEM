@@ -722,28 +722,31 @@ namespace helfem {
       const helfem::Vector Fd = pt_->fock_diagonal(rdm_.D);
       const helfem::Matrix & Fg = Fg_;
 
-      std::vector<double> h(pairs_.size());
-      for (size_t k = 0; k < pairs_.size(); k++) {
-        // Equivalent images have equal diagonals; the tied parameter's is
-        // their sum, i.e. the representative's times the number of images.
-        const Eigen::Index p = pairs_[k][0].p, q = pairs_[k][0].q;
-        const double nimg = (double) pairs_[k].size();
+      auto diag = [&](Eigen::Index p, Eigen::Index q) {
         const bool q_inactive = q < ninact_;
         const bool p_active = p < ninact_ + nact_;
-        double v;
-        if (q_inactive && !p_active) {
-          v = 4.0 * (Fd(p) - Fd(q));
-        } else if (q_inactive) {
+        if (q_inactive && !p_active)
+          return 4.0 * (Fd(p) - Fd(q));
+        if (q_inactive) {
           const double Dtt = rdm_.D(p - ninact_, p - ninact_);
-          v = 4.0 * (Fd(p) - Fd(q)) + 2.0 * Dtt * Fd(q) - 2.0 * Fg(p, p);
-        } else {
-          const double Dtt = rdm_.D(q - ninact_, q - ninact_);
-          v = 2.0 * Dtt * Fd(p) - 2.0 * Fg(q, q);
+          return 4.0 * (Fd(p) - Fd(q)) + 2.0 * Dtt * Fd(q) - 2.0 * Fg(p, p);
         }
+        const double Dtt = rdm_.D(q - ninact_, q - ninact_);
+        return 2.0 * Dtt * Fd(p) - 2.0 * Fg(q, q);
+      };
+      std::vector<double> h(pairs_.size());
+      for (size_t k = 0; k < pairs_.size(); k++) {
+        // The tied parameter's diagonal is the sum over its images. They
+        // are equal only when the state treats the images alike, as at
+        // M_L = 0; at M_L != 0 a +m and a -m active orbital can hold
+        // different occupations, and one image's diagonal times their
+        // number then misses the other's: with the empty one as the
+        // representative, by the whole curvature.
+        double v = 0.0;
+        for (const auto & pr : pairs_[k]) v += diag(pr.p, pr.q);
         // Rotations into an empty or full active orbital are (nearly)
         // redundant and have a vanishing diagonal; keep the sign, bound
         // the magnitude away from zero.
-        v *= nimg;
         h[k] = std::copysign(std::max(std::abs(v), 1e-4), v);
       }
       if (nci()) {
@@ -764,7 +767,6 @@ namespace helfem {
                nrot(), nci(), (int) ninact_, (int) nact_, ci_.ndet(), ci_.ncsf());
         fflush(stdout);
       }
-
       otr::Callbacks cb;
       cb.update = [&](const double * x, double & f, double * grad, double * hdiag) {
         adopt(rotated(x), ci_at(x));

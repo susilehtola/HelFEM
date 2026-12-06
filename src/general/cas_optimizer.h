@@ -190,6 +190,9 @@ namespace helfem {
       std::vector<double> gradient() const;
       /// Hessian times x at the current point (TwoStep: orbital block only).
       std::vector<double> hessian_vector(const std::vector<double> & x);
+      /// Approximate Hessian diagonal, the preconditioner's: Fock-matrix
+      /// estimates for the rotations, 2(H_II - E) for the CSFs.
+      std::vector<double> hessian_diagonal() const;
 
       const helfem::Matrix & orbitals() const { return C_; }
       /// The CI state in the determinant basis (the lowest root).
@@ -250,9 +253,6 @@ namespace helfem {
       /// Adopt C (and, Coupled, the CSF vector ccsf) as the current point
       /// and refresh everything above. TwoStep re-solves the CI.
       void adopt(const helfem::Matrix & C, const std::vector<double> & ccsf);
-      /// Approximate Hessian diagonal: Fock-matrix estimates for the
-      /// rotations, 2(H_II - E) for the CSFs.
-      std::vector<double> hessian_diagonal() const;
     };
 
     /// What a driver asks for with --casact and friends.
