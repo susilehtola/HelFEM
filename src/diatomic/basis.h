@@ -188,8 +188,10 @@ namespace helfem {
         /// (L,|M|), K = sum_p sigma_p W_p R V_p with W_p = [M0_p' M2_p'] and
         /// V_p = [M0_p'; M2_p'] (M_p the channel blocks of Cholesky vector
         /// p). Stacking W_p over p as rows (cd_KW, Nprim*r x 2*Nprim) and
-        /// sigma_p V_p over p as rows (cd_KV, r*2*Nprim x Nprim) turns the
-        /// 8r tiny products per output block into two GEMMs.
+        /// sigma_p V_p over p as rows (cd_KV, r*2*Nprim x Nprim) lets
+        /// exchange() assemble the full exchange-ordered tensor of one
+        /// (L,|M|) with a single GEMM, which it does on the fly rather than
+        /// storing it for every (L,|M|), where it would grow as nnodes^4.
         std::vector<helfem::Matrix> cd_KW, cd_KV;
         /// Relative eigenvalue threshold for the factorization above
         double cd_thresh;

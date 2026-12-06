@@ -1800,6 +1800,14 @@ namespace helfem {
         const auto & cpl = ang_cpl;
 
         const size_t Nrad2(Nrad*Nrad);
+        // The in-element exchange tensor of the current (L,M), per element
+        std::vector<helfem::Matrix> Gel(Nel);
+        for(size_t iel=0;iel<Nel;iel++) {
+          size_t ifirst, ilast;
+          radial_.idx(iel,ifirst,ilast);
+          if(cd_KV[iel].cols() != (Eigen::Index) (ilast-ifirst+1))
+            throw std::logic_error("In-element integral factors do not match the element.\n");
+        }
 
 #ifdef _OPENMP
 #pragma omp parallel
@@ -1809,24 +1817,57 @@ namespace helfem {
           // per sign of M, or -1.
           std::vector<long> lpos[2] = {std::vector<long>(Nang,-1), std::vector<long>(Nang,-1)};
           std::vector<size_t> Lset[2], Kset;
-          helfem::Matrix X, U, Y, Rb(2*Nrad,2*Nrad), T;
+          helfem::Matrix X, U, Y, T, Wt, Vt, H, Rall, Kall;
 
-          // Each j writes only its own rows of K, so the threads share
-          // nothing and the result does not depend on the schedule.
+          for(size_t ilm=0;ilm<Nlm;ilm++) {
+            // The in-element integrals of this (L,M) in exchange order,
+            //   G_e[(j,k),(a,b)] = sum_p W_p(j,a) V_p(b,k),
+            // so that vec K(j,k) = -G_e vec Rb for every output block at
+            // once (see the contraction below). Stored for every (L,M),
+            // G_e grows as nnodes^4, which is why compute_tei keeps only
+            // the Cholesky factors; one (L,M) at a time it is a few MB.
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for(size_t iel=0;iel<Nel;iel++) {
+              const helfem::Matrix & KW = cd_KW[ilm*Nel+iel];
+              const helfem::Matrix & KV = cd_KV[ilm*Nel+iel];
+              const Eigen::Index Ni(KV.cols()), Ni2(Ni*Ni), r(KW.rows()/Ni);
+              // Wt(j+Ni*a, p) = W_p(j,a), Vt(b+2Ni*k, p) = V_p(b,k)
+              Wt.resize(2*Ni2, r);
+              Vt.resize(2*Ni2, r);
+              for(Eigen::Index p=0;p<r;p++)
+                for(Eigen::Index a=0;a<2*Ni;a++)
+                  for(Eigen::Index j=0;j<Ni;j++) {
+                    Wt(j+Ni*a, p) = KW(j+Ni*p, a);
+                    Vt(a+2*Ni*j, p) = KV(p+r*a, j);
+                  }
+              H.noalias() = Wt*Vt.transpose();
+              helfem::Matrix & G = Gel[iel];
+              G.resize(Ni2, 4*Ni2);
+              for(Eigen::Index k=0;k<Ni;k++)
+                for(Eigen::Index b=0;b<2*Ni;b++)
+                  for(Eigen::Index a=0;a<2*Ni;a++)
+                    for(Eigen::Index j=0;j<Ni;j++)
+                      G(j+Ni*k, a+2*Ni*b) = H(j+Ni*a, b+2*Ni*k);
+            }
+
+            const int Mabs(lm_map[ilm].second);
+            const int nsign(Mabs ? 2 : 1);
+
+            // Each j writes only its own rows of K, and the (L,M) are
+            // taken in order, so the threads share nothing and the
+            // result does not depend on the schedule.
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic)
 #endif
-          for(size_t jang=0;jang<Nang;jang++) {
-            // With a +-m symmetric density, K(-m,-m) is the mirror
-            // image of K(+m,+m): the same radial problem with every m
-            // negated, and the Gaunt couplings are invariant under a
-            // global m negation. Build the m >= 0 half and copy.
-            if(mirror && mval_(jang) < 0)
-              continue;
-
-            for(size_t ilm=0;ilm<Nlm;ilm++) {
-              const int Mabs(lm_map[ilm].second);
-              const int nsign(Mabs ? 2 : 1);
+            for(size_t jang=0;jang<Nang;jang++) {
+              // With a +-m symmetric density, K(-m,-m) is the mirror
+              // image of K(+m,+m): the same radial problem with every m
+              // negated, and the Gaunt couplings are invariant under a
+              // global m negation. Build the m >= 0 half and copy.
+              if(mirror && mval_(jang) < 0)
+                continue;
 
               // Density columns l reached from j, per sign of M
               for(int s=0;s<nsign;s++) {
@@ -1888,7 +1929,43 @@ namespace helfem {
                 for(size_t l : Lset[s])
                   lpos[s][l] = -1;
 
-              // Radial contraction into K(j,k)
+              if(!nK)
+                continue;
+
+              // Radial contraction into K(j,k). Within an element,
+              //   K(j,k) = (jk;il) R(i,l)
+              // (the complex conjugation hits i and l, as in the density
+              // matrix), with the integrals in RI form
+              //   T_ab[(i,j),(k,l)] = s_ab sum_P sigma_P M^P_a[i,j] M^P_b[k,l],
+              // s_00 = s_22 = +1, s_02 = s_20 = -1 the signs of the 2-channel
+              // kernel, which cancel against those in R'_ab: R_xy above
+              // carries none. So K(j,k) = -sum_p W_p Rb V_p, with
+              // W_p = [M0' M2'], V_p = sigma_p [M0'; M2'] (cd_KW, cd_KV) and
+              // Rb = [R00 R01; R10 R11]. With r ~ 2 Ni vectors that is
+              // 12 r Ni^3 ~ 24 Ni^4 flops per output block, in two small
+              // GEMMs; the same contraction through G_e is 8 Ni^4 flops, and
+              // one GEMM for all the blocks of this (j,L,M).
+              for(size_t iel=0;iel<Nel;iel++) {
+                size_t ifirst, ilast;
+                radial_.idx(iel,ifirst,ilast);
+                const Eigen::Index Ni(ilast-ifirst+1);
+                const helfem::Matrix & G = Gel[iel];
+                Rall.resize(4*Ni*Ni, nK);
+                for(Eigen::Index ik=0;ik<nK;ik++) {
+                  Eigen::Map<helfem::Matrix> Rb(Rall.col(ik).data(), 2*Ni, 2*Ni);
+                  Rb.topLeftCorner(Ni,Ni)     = Eigen::Map<const helfem::Matrix>(Y.col(ik).data(), Nrad, Nrad).block(ifirst,ifirst,Ni,Ni);
+                  Rb.topRightCorner(Ni,Ni)    = Eigen::Map<const helfem::Matrix>(Y.col(nK+ik).data(), Nrad, Nrad).block(ifirst,ifirst,Ni,Ni);
+                  Rb.bottomLeftCorner(Ni,Ni)  = Eigen::Map<const helfem::Matrix>(Y.col(ik).data()+Nrad2, Nrad, Nrad).block(ifirst,ifirst,Ni,Ni);
+                  Rb.bottomRightCorner(Ni,Ni) = Eigen::Map<const helfem::Matrix>(Y.col(nK+ik).data()+Nrad2, Nrad, Nrad).block(ifirst,ifirst,Ni,Ni);
+                }
+                Kall.noalias() = G*Rall;
+                for(Eigen::Index ik=0;ik<nK;ik++)
+                  K.block(jang*Nrad+ifirst,Kset[ik]*Nrad+ifirst,Ni,Ni) -= Eigen::Map<const helfem::Matrix>(Kall.col(ik).data(), Ni, Ni);
+              }
+
+              // Between elements the integrals are separable: when
+              // r(iel) > r(jel), iel gets Q and jel gets P. The 0-2 cross
+              // terms carry the kernel's minus sign.
               for(Eigen::Index ik=0;ik<nK;ik++) {
                 const size_t kang(Kset[ik]);
                 const Eigen::Map<const helfem::Matrix> R00(Y.col(ik).data(), Nrad, Nrad);
@@ -1896,87 +1973,31 @@ namespace helfem {
                 const Eigen::Map<const helfem::Matrix> R01(Y.col(nK+ik).data(), Nrad, Nrad);
                 const Eigen::Map<const helfem::Matrix> R11(Y.col(nK+ik).data()+Nrad2, Nrad, Nrad);
 
-                // Loop over elements: output
                 for(size_t iel=0;iel<Nel;iel++) {
                   size_t ifirst, ilast;
                   radial_.idx(iel,ifirst,ilast);
-
-                  // Input
                   for(size_t jel=0;jel<Nel;jel++) {
+                    if(iel == jel)
+                      continue;
                     size_t jfirst, jlast;
                     radial_.idx(jel,jfirst,jlast);
-
-                    // Number of functions in the two elements
-                    size_t Ni(ilast-ifirst+1);
-                    size_t Nj(jlast-jfirst+1);
-
+                    const size_t Ni(ilast-ifirst+1);
+                    const size_t Nj(jlast-jfirst+1);
                     auto Kb = K.block(jang*Nrad+ifirst,kang*Nrad+jfirst,Ni,Nj);
 
-                    if(iel == jel) {
-                      /*
-                        The exchange matrix is given by
-                        K(jk) = (ij|kl) P(il)
-                        i.e. the complex conjugation hits i and l as
-                        in the density matrix.
+                    const helfem::Matrix & iint0=(iel>jel) ? disjoint_Q0[ilm*Nel+iel] : disjoint_P0[ilm*Nel+iel];
+                    const helfem::Matrix & iint2=(iel>jel) ? disjoint_Q2[ilm*Nel+iel] : disjoint_P2[ilm*Nel+iel];
+                    const helfem::Matrix & jint0=(iel>jel) ? disjoint_P0[ilm*Nel+jel] : disjoint_Q0[ilm*Nel+jel];
+                    const helfem::Matrix & jint2=(iel>jel) ? disjoint_P2[ilm*Nel+jel] : disjoint_Q2[ilm*Nel+jel];
 
-                        To get this in the proper order, we permute the integrals
-                        K(jk) = (jk;il) P(il)
-                      */
+                    // (Niel x Njel) = (Niel x Njel) x (Njel x Njel)
+                    T.noalias() = R00.block(ifirst,jfirst,Ni,Nj)*jint0.transpose();
+                    T.noalias() -= R01.block(ifirst,jfirst,Ni,Nj)*jint2.transpose();
+                    Kb.noalias() -= iint0*T;
 
-                      // RI-K contraction. The in-element integrals are stored as
-                      //   T_ab[(i,j),(k,l)] = s_ab sum_P sigma_P M^P_a[i,j] M^P_b[k,l]
-                      // with s_00 = s_22 = +1, s_02 = s_20 = -1 (the signs of the
-                      // 2-channel kernel W), and M^P_a the a-channel part of
-                      // Cholesky vector P reshaped to (Ni x Ni), column-major --
-                      // the same (i,j) -> j*Ni+i order the tensors used.
-                      //
-                      // K(j,k) = sum_ab s_ab sum_il T_ab[(i,j),(k,l)] R'_ab(i,l)
-                      //        = sum_P sigma_P sum_ab M^P_a' R_ab M^P_b'
-                      //
-                      // with R'_ab the angular sum under the kernel signs, which
-                      // cancel against s_ab: R_xy above carries none. That is
-                      // the standard RI-K. No exchange-ordered tensor is needed
-                      // -- which is just as well, since that pairing is full
-                      // rank.
-                      //
-                      // Per vector that is   W_p Rb V_p,   W_p = [M0' M2'],
-                      // V_p = [M0'; M2'], Rb = [R00 R01; R10 R11], and the sum
-                      // over p is two GEMMs on the stacked layouts cd_KW / cd_KV:
-                      // T = KW Rb holds W_p Rb in rows p*Ni.., which read as an
-                      // (Ni x r*2Ni) matrix line up with the rows of KV. Doing
-                      // the 8r products one by one, with Ni ~ 16 and r ~ 30,
-                      // cost more in BLAS call overhead and temporaries than in
-                      // arithmetic. (Batching the first product over output
-                      // blocks was measured too, and is slower: the second then
-                      // needs T transposed.)
-                      const helfem::Matrix & KW = cd_KW[ilm*Nel+iel];
-                      const helfem::Matrix & KV = cd_KV[ilm*Nel+iel];
-
-                      Rb.topLeftCorner(Ni,Nj)     = R00.block(ifirst,jfirst,Ni,Nj);
-                      Rb.block(0,Nj,Ni,Nj)        = R01.block(ifirst,jfirst,Ni,Nj);
-                      Rb.block(Ni,0,Ni,Nj)        = R10.block(ifirst,jfirst,Ni,Nj);
-                      Rb.block(Ni,Nj,Ni,Nj)       = R11.block(ifirst,jfirst,Ni,Nj);
-
-                      T.noalias() = KW*Rb.topLeftCorner(2*Ni,2*Nj);
-                      Kb.noalias() -= Eigen::Map<const helfem::Matrix>(T.data(), Ni, KV.rows()) * KV;
-
-                    } else {
-                      // Disjoint integrals. When r(iel)>r(jel), iel gets Q, jel gets P.
-                      // The 0-2 cross terms carry the kernel's minus sign.
-                      const helfem::Matrix & iint0=(iel>jel) ? disjoint_Q0[ilm*Nel+iel] : disjoint_P0[ilm*Nel+iel];
-                      const helfem::Matrix & iint2=(iel>jel) ? disjoint_Q2[ilm*Nel+iel] : disjoint_P2[ilm*Nel+iel];
-                      const helfem::Matrix & jint0=(iel>jel) ? disjoint_P0[ilm*Nel+jel] : disjoint_Q0[ilm*Nel+jel];
-                      const helfem::Matrix & jint2=(iel>jel) ? disjoint_P2[ilm*Nel+jel] : disjoint_Q2[ilm*Nel+jel];
-
-                      // (Niel x Njel) = (Niel x Njel) x (Njel x Njel)
-                      T.noalias() = R00.block(ifirst,jfirst,Ni,Nj)*jint0.transpose();
-                      T.noalias() -= R01.block(ifirst,jfirst,Ni,Nj)*jint2.transpose();
-                      Kb.noalias() -= iint0*T;
-
-                      T.noalias() = R10.block(ifirst,jfirst,Ni,Nj)*jint0.transpose();
-                      T.noalias() -= R11.block(ifirst,jfirst,Ni,Nj)*jint2.transpose();
-                      Kb.noalias() += iint2*T;
-                    }
+                    T.noalias() = R10.block(ifirst,jfirst,Ni,Nj)*jint0.transpose();
+                    T.noalias() -= R11.block(ifirst,jfirst,Ni,Nj)*jint2.transpose();
+                    Kb.noalias() += iint2*T;
                   }
                 }
               }
