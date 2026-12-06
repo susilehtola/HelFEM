@@ -867,6 +867,15 @@ namespace helfem {
         return out;
       }
 
+      std::vector<int> TwoDBasis::sym_parity(int symm) const {
+        // Block for block as sym_labels: each m gives g, then u
+        std::vector<int> out;
+        if(symm==2)
+          for(size_t b=0;b<sym_m(2).size();b++)
+            out.push_back((int) (b%2));
+        return out;
+      }
+
       helfem::Matrix TwoDBasis::Sinvh(bool chol, int sym) const {
         // Form overlap matrix
         helfem::Matrix S(overlap());

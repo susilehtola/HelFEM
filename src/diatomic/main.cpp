@@ -1128,7 +1128,11 @@ int main(int argc, char **argv) {
     // symmetrizing the RDMs, whatever symmetry the SCF was run in: the
     // exact solution has it, and imposing it keeps every density the CAS
     // builds m-mirror symmetric, which exchange() detects and exploits.
-    const int csymm = 1;
+    // A homonuclear molecule without a field has inversion symmetry as
+    // well, and the basis functions definite parity, so the blocks are then
+    // per (m, parity): orbital parity stays exact, and the CI is solved in
+    // one parity (--casparity), half the determinants of the M_L sector.
+    const int csymm = (Z1 == Z2 && Ez == 0.0 && Qzz == 0.0) ? 2 : 1;
     const std::vector<std::vector<Eigen::Index>> cdsym =
         (csymm == symm) ? dsym : basis.sym_idx(csymm);
     const std::vector<helfem::Matrix> cSinvh =
@@ -1137,7 +1141,8 @@ int main(int argc, char **argv) {
     const helfem::diatomic::basis::DiatomicCASEngine jk(basis, T + Vnuc + Vel);
     helfem::cas::KokkosScope kokkos;
     const helfem::cas::CASSCFResult cres = helfem::cas::casscf_from_scf(
-        jk, S, P_scf, cdsym, cSinvh, basis.sym_labels(csymm), basis.sym_m(csymm), Ntot,
+        jk, S, P_scf, cdsym, cSinvh, basis.sym_labels(csymm), basis.sym_m(csymm),
+        basis.sym_parity(csymm), Ntot,
         helfem::cas::request(parser, verbosity));
     helfem::cas::print_total_energies(cres, Enucr);
 #else

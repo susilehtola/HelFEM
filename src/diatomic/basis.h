@@ -387,6 +387,9 @@ namespace helfem {
         /// The m of each block of sym_idx(symm); empty when the blocks have
         /// no signed m (symm = 0 and 3).
         std::vector<int> sym_m(int symm) const;
+        /// The inversion parity of each block of sym_idx(symm), 0 g or 1 u;
+        /// empty unless symm = 2 (homonuclear only).
+        std::vector<int> sym_parity(int symm) const;
         /// Largest |m| present in the basis.
         int absm_max() const;
         /// Declare that every density handed to exchange() will be

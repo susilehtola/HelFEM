@@ -314,6 +314,62 @@ int main() {
     }
   }
 
+  printf("\n7  inversion parity: a model homonuclear active space\n");
+  {
+    // sigma_g, sigma_u, pi_u(+-1), pi_g(+-1), delta_g(+-2): the orbitals of
+    // a homonuclear diatomic, with model integrals that conserve M_L and
+    // parity and have the symmetries of complex orbitals. Within M_L = 0
+    // the g and u sectors must partition the CSFs, and the M_L sector's
+    // ground state must be the lower of theirs.
+    const std::vector<int> m = {0, 0, 1, -1, 1, -1, 2, -2};
+    const std::vector<int> p = {0, 1, 1, 1, 0, 0, 0, 0};
+    const int n = (int) m.size();
+    cas::ActiveHamiltonian ah;
+    ah.h_eff = helfem::Matrix::Zero(n, n);
+    unsigned seed = 12345;
+    auto rnd = [&seed]() {
+      seed = seed * 1103515245u + 12345u;
+      return ((seed >> 8) & 0xffff) / 65536.0 - 0.5;
+    };
+    for (int t = 0; t < n; t++)
+      for (int u = 0; u <= t; u++)
+        if (m[t] == m[u] && p[t] == p[u])
+          ah.h_eff(t, u) = ah.h_eff(u, t) = (t == u) ? -2.0 + 0.3 * t : 0.1 * rnd();
+    ah.eri.assign((size_t) n * n * n * n, 0.0);
+    auto I = [n](int a, int b, int c, int d) { return ((size_t(a) * n + b) * n + c) * n + d; };
+    for (int t = 0; t < n; t++)
+      for (int u = 0; u < n; u++)
+        for (int v = 0; v < n; v++)
+          for (int w = 0; w < n; w++) {
+            if (m[t] - m[u] + m[v] - m[w] != 0 || (p[t] + p[u] + p[v] + p[w]) % 2)
+              continue;
+            const size_t a = I(t, u, v, w), b = I(v, w, t, u), c = I(u, t, w, v), d = I(w, v, u, t);
+            if (a > std::min({b, c, d}))
+              continue;
+            const double x = 0.05 * rnd() + ((t == u && v == w) ? 0.3 : 0.0);
+            ah.eri[a] = ah.eri[b] = ah.eri[c] = ah.eri[d] = x;
+          }
+    for (int twoS : {0, 2}) {
+      const int na = (4 + twoS) / 2, nb = (4 - twoS) / 2;
+      cas::CASCI all(n, na, nb, m, 0);
+      all.set_hamiltonian(ah);
+      std::vector<double> c;
+      const double E = all.solve_ground(c);
+      size_t nsec = 0;
+      double Emin = 1e300;
+      for (int gu : {0, 1}) {
+        cas::CASCI cs(n, na, nb, m, 0, p, gu);
+        cs.set_hamiltonian(ah);
+        nsec += cs.ncsf();
+        std::vector<double> cg;
+        Emin = std::min(Emin, cs.solve_ground(cg));
+      }
+      printf("  %s: %zu CSFs at M_L = 0\n", twoS ? "triplet" : "singlet", all.ncsf());
+      check("  the g and u sectors partition the CSFs", (double) nsec, (double) all.ncsf(), 0.0);
+      check("  the lower parity ground state is the ground state", Emin, E, 1e-10);
+    }
+  }
+
   printf("\n%s\n", nfail ? "CASCI TEST FAILED" : "CASCI TEST PASSED");
   return nfail ? 1 : 0;
 }

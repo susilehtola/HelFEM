@@ -89,9 +89,10 @@ namespace helfem {
     namespace {
       /// The M_L sector as reci sees it: m mod n in Z_n, with n larger than
       /// twice the largest |M_L| the electrons can reach, so that no two
-      /// reachable M_L share a label.
+      /// reachable M_L share a label. With orbital parities, Z_n x Z_2,
+      /// label parity * n + (m mod n).
       std::optional<CISymmetry> ml_sector(const std::vector<int> & m, int nalpha, int nbeta,
-                                          int ML) {
+                                          int ML, const std::vector<int> & parity, int gu) {
         if (m.empty())
           return std::nullopt;
         std::vector<int> am;
@@ -102,8 +103,14 @@ namespace helfem {
         for (int k = 0; k < nbeta; k++) Mmax += am[(size_t) k];
         const int n = 2 * std::max(Mmax, std::abs(ML)) + 1;
         auto label = [n](int x) { return (x % n + n) % n; };
-        CISymmetry sym{reci::SymmetryGroup::cyclic((size_t) n), {}, label(ML)};
-        for (int x : m) sym.orbital_irreps.push_back(label(x));
+        if (parity.empty()) {
+          CISymmetry sym{reci::SymmetryGroup::cyclic((size_t) n), {}, label(ML)};
+          for (int x : m) sym.orbital_irreps.push_back(label(x));
+          return sym;
+        }
+        CISymmetry sym{reci::SymmetryGroup::cyclic_times_z2((size_t) n), {}, gu * n + label(ML)};
+        for (size_t t = 0; t < m.size(); t++)
+          sym.orbital_irreps.push_back(parity[t] * n + label(m[t]));
         return sym;
       }
 
@@ -135,10 +142,12 @@ namespace helfem {
       CISolver solver;
       bool have_h = false;
 
-      Impl(int nact_, int na, int nb, const std::vector<int> & m, int ML)
+      Impl(int nact_, int na, int nb, const std::vector<int> & m, int ML,
+           const std::vector<int> & parity, int gu)
           : nact((size_t) nact_),
             solver((size_t) nact_, (size_t) na, (size_t) nb, na - nb,
-                   reci::ERISymmetry::FourFold, solver_options(), ml_sector(m, na, nb, ML)) {}
+                   reci::ERISymmetry::FourFold, solver_options(),
+                   ml_sector(m, na, nb, ML, parity, gu)) {}
 
       const reci::CISigmaBuilder<double> & builder() const {
         if (!have_h)
@@ -147,7 +156,8 @@ namespace helfem {
       }
     };
 
-    CASCI::CASCI(int nact, int nalpha, int nbeta, const std::vector<int> & m, int ML) {
+    CASCI::CASCI(int nact, int nalpha, int nbeta, const std::vector<int> & m, int ML,
+                 const std::vector<int> & parity, int gu) {
       if (!Kokkos::is_initialized())
         throw std::logic_error("CASCI: Kokkos is not initialized; hold a "
                                "helfem::cas::KokkosScope in main()");
@@ -157,10 +167,18 @@ namespace helfem {
         throw std::invalid_argument("CASCI: electrons do not fit the active space");
       if (!m.empty() && m.size() != (size_t) nact)
         throw std::invalid_argument("CASCI: give the m of every active orbital, or none");
-      impl_ = std::make_unique<Impl>(nact, nalpha, nbeta, m, ML);
+      if (!parity.empty() && (m.empty() || parity.size() != m.size()))
+        throw std::invalid_argument("CASCI: a parity needs the m of every active orbital too");
+      for (int p : parity)
+        if (p != 0 && p != 1)
+          throw std::invalid_argument("CASCI: parities are 0 (g) or 1 (u)");
+      if (gu != 0 && gu != 1)
+        throw std::invalid_argument("CASCI: the target parity is 0 (g) or 1 (u)");
+      impl_ = std::make_unique<Impl>(nact, nalpha, nbeta, m, ML, parity, gu);
       if (ncsf() == 0)
         throw std::invalid_argument("CASCI: no configuration of the active electrons has M_L = "
-                                    + std::to_string(ML));
+                                    + std::to_string(ML)
+                                    + (parity.empty() ? "" : gu ? ", u" : ", g"));
     }
 
     CASCI::~CASCI() = default;

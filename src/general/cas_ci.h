@@ -86,8 +86,13 @@ namespace helfem {
       /// other sectors are other states. Without, it is over every M_L, and
       /// since H never couples two sectors, the solver's guess decides which
       /// one the "ground state" it returns lies in.
-      /// Throws std::invalid_argument if no configuration has that M_L.
-      CASCI(int nact, int nalpha, int nbeta, const std::vector<int> & m = {}, int ML = 0);
+      /// Given also the inversion parity of each active orbital (0 g, 1 u;
+      /// a homonuclear diatomic), the CI is that of the parity `gu` alone
+      /// within the sector, which H conserves too: half the determinants.
+      /// Throws std::invalid_argument if no configuration has that M_L (and
+      /// parity).
+      CASCI(int nact, int nalpha, int nbeta, const std::vector<int> & m = {}, int ML = 0,
+            const std::vector<int> & parity = {}, int gu = 0);
       ~CASCI();
       CASCI(const CASCI &) = delete;
       CASCI & operator=(const CASCI &) = delete;

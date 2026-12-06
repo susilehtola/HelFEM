@@ -836,6 +836,7 @@ namespace helfem {
                                  const std::vector<helfem::Matrix> & Sinvh,
                                  const std::vector<std::string> & block_name,
                                  const std::vector<int> & block_m,
+                                 const std::vector<int> & block_parity,
                                  int Ntot, const CASRequest & req) {
       const int nactel = Ntot - 2 * req.ninact;
       if (req.twoS < 0 || nactel < 0 || req.twoS > nactel || (nactel - req.twoS) % 2 != 0
@@ -867,16 +868,22 @@ namespace helfem {
         fflush(stdout);
       }
 
-      std::vector<int> active_m;
+      std::vector<int> active_m, active_parity;
       if (!block_m.empty())
         for (int t = 0; t < req.nact; t++)
           active_m.push_back(block_m.at((size_t) label[(size_t) (req.ninact + t)]));
-      CASCI ci(req.nact, (nactel + req.twoS) / 2, (nactel - req.twoS) / 2, active_m, req.ML);
+      if (!block_parity.empty())
+        for (int t = 0; t < req.nact; t++)
+          active_parity.push_back(block_parity.at((size_t) label[(size_t) (req.ninact + t)]));
+      CASCI ci(req.nact, (nactel + req.twoS) / 2, (nactel - req.twoS) / 2, active_m, req.ML,
+               active_parity, req.parity);
       if (req.options.verbosity >= 1) {
         if (active_m.empty())
           printf("The CI is over every M_L: the blocks have no m.\n");
-        else
+        else if (active_parity.empty())
           printf("The CI is in the M_L = %i sector.\n", req.ML);
+        else
+          printf("The CI is in the M_L = %i, %s sector.\n", req.ML, req.parity ? "u" : "g");
         if (req.weights.size() > 1)
           printf("The energy is averaged over the %zu lowest roots.\n", req.weights.size());
         fflush(stdout);

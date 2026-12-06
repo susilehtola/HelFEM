@@ -262,6 +262,9 @@ namespace helfem {
       int twoS = 0;
       /// M_L of the target state, when the active orbitals have definite m
       int ML = 0;
+      /// Inversion parity of the target state, 0 g or 1 u, when the active
+      /// orbitals have definite parity
+      int parity = 0;
       Coupling coupling = Coupling::Coupled;
       /// One weight per averaged state; empty for the ground state alone
       std::vector<double> weights;
@@ -273,14 +276,17 @@ namespace helfem {
     /// correlating_virtuals, reports them with `block_name`, and runs the
     /// optimizer. `block_m` gives the m of each block, which puts the CI in
     /// the M_L = req.ML sector; empty when the blocks have no m (--symmetry=0),
-    /// and the CI is then over every M_L. Returns the electronic energy. The
-    /// caller must hold a KokkosScope.
+    /// and the CI is then over every M_L. `block_parity` gives the inversion
+    /// parity of each block (0 g, 1 u) when the blocks have one, which puts
+    /// the CI in the parity req.parity as well; empty otherwise. Returns the
+    /// electronic energy. The caller must hold a KokkosScope.
     CASSCFResult casscf_from_scf(const JKProvider & jk, const helfem::Matrix & S,
                                  const helfem::Matrix & P,
                                  const std::vector<std::vector<Eigen::Index>> & dsym,
                                  const std::vector<helfem::Matrix> & Sinvh,
                                  const std::vector<std::string> & block_name,
                                  const std::vector<int> & block_m,
+                                 const std::vector<int> & block_parity,
                                  int Ntot, const CASRequest & req);
 
   } // namespace cas

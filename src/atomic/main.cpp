@@ -1005,7 +1005,7 @@ int main(int argc, char **argv) {
     const helfem::atomic::basis::AtomicCASEngine jk(basis, T + Vnuc + Vel + Vconf);
     helfem::cas::KokkosScope kokkos;
     const helfem::cas::CASSCFResult cres = helfem::cas::casscf_from_scf(
-        jk, S, Pa_scf + Pb_scf, cdsym, cSinvh, basis.sym_labels(csymm), basis.sym_m(csymm), Ntot,
+        jk, S, Pa_scf + Pb_scf, cdsym, cSinvh, basis.sym_labels(csymm), basis.sym_m(csymm), {}, Ntot,
         helfem::cas::request(parser, verbosity));
     helfem::cas::print_total_energies(cres, Enucr);
 #else
