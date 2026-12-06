@@ -673,10 +673,18 @@ namespace helfem {
       if (coupled) {
         t = project_out(std::vector<double>(x.begin() + nrot(), x.end()), ccsf_);
         tdet = ci_.to_det(t);
-        const RDMs a = rdms(tdet, c_), b = rdms(c_, tdet);
-        Dt = a.D + b.D;
+        // <0|e_pqrs|t> = <t|e_qpsr|0> for real vectors, so one transition
+        // RDM gives both halves.
+        const RDMs a = rdms(tdet, c_);
+        const size_t n = (size_t) nact_;
+        Dt = a.D + a.D.transpose();
         dt.resize(a.d.size());
-        for (size_t i = 0; i < dt.size(); i++) dt[i] = a.d[i] + b.d[i];
+        for (size_t p = 0; p < n; p++)
+          for (size_t q = 0; q < n; q++)
+            for (size_t r = 0; r < n; r++)
+              for (size_t s = 0; s < n; s++)
+                dt[((p * n + q) * n + r) * n + s] =
+                    a.d[((p * n + q) * n + r) * n + s] + a.d[((q * n + p) * n + s) * n + r];
       }
 
       ActiveHamiltonian dH;
