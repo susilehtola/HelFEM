@@ -365,6 +365,38 @@ int main() {
     report("J is not symmetric for this density", (J - J.transpose()).cwiseAbs().maxCoeff() > 1e-8 * J.cwiseAbs().maxCoeff());
   }
 
+  printf("\n7  a parallel B field: paramagnetic part is -(B/2) m S per m block\n");
+  {
+    // diatomic/main.cpp gives the CAS only the diamagnetic (even in B) part
+    // of Bz_field as a one-electron operator, and the paramagnetic part as
+    // the constant -(B/2) M_L. That is exact only if, within each m block,
+    // the odd part is -(B/2) m times the overlap -- and it keeps the +m and
+    // -m blocks equivalent only if the even part is the same for both.
+    const double B = 0.37;
+    const helfem::Matrix Vp = basis.Bz_field(B), Vm = basis.Bz_field(-B);
+    const helfem::Matrix Vdia = 0.5 * (Vp + Vm), Vpara = 0.5 * (Vp - Vm);
+    const auto blocks = basis.sym_idx(1);
+    const std::vector<int> bm = basis.sym_m(1);
+    double dpara = 0.0, ddia = 0.0, scale = Vpara.cwiseAbs().maxCoeff();
+    for (size_t b = 0; b < blocks.size(); b++) {
+      const helfem::Matrix ref = -0.5 * B * bm[b] * S(blocks[b], blocks[b]);
+      dpara = std::max(dpara, (Vpara(blocks[b], blocks[b]) - ref).cwiseAbs().maxCoeff());
+      for (size_t c = 0; c < blocks.size(); c++)
+        if (bm[c] == -bm[b] && blocks[c].size() == blocks[b].size())
+          ddia = std::max(ddia, (Vdia(blocks[b], blocks[b]) - Vdia(blocks[c], blocks[c]))
+                                    .cwiseAbs().maxCoeff());
+    }
+    // Nothing couples different (m, parity) blocks: the CAS of a homonuclear
+    // molecule keeps working in g/u blocks with the field on.
+    helfem::Matrix Voff = Vp;
+    for (const auto & bl : basis.sym_idx(2)) Voff(bl, bl).setZero();
+    printf("  |Vpara|max %.3e:  vs -(B/2) m S err %.2e   +m/-m Vdia diff %.2e   off-block %.2e\n",
+           scale, dpara, ddia, Voff.cwiseAbs().maxCoeff());
+    report("paramagnetic block == -(B/2) m S", dpara < 1e-12 * std::max(1.0, scale));
+    report("diamagnetic +m and -m blocks are equal", ddia < 1e-14);
+    report("the field couples no (m, parity) blocks", Voff.cwiseAbs().maxCoeff() < 1e-14);
+  }
+
   printf("\n%s\n", nfail ? "DIATOMIC CAS TEST FAILED" : "DIATOMIC CAS TEST PASSED");
   return nfail ? 1 : 0;
 }

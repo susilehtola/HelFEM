@@ -4122,6 +4122,105 @@
         "--casact=4",
         "--casinact=1"
       ]
+    },
+    {
+      "name": "diatomic-H2-hf-cas21-Bz",
+      "code": "diatomic",
+      "tags": [
+        "diatomic",
+        "restricted",
+        "hf",
+        "cas",
+        "reci",
+        "field"
+      ],
+      "_why": "Grid from diatomic_cbasis --thresh=6. H2 in a parallel magnetic field: CAS(2,1) is the RHF wave function, so CASSCF must reproduce the SCF energy. The CAS takes only the diamagnetic part of the field as a one-electron operator; the paramagnetic part is a constant per M_L sector.",
+      "args": [
+        "--Z1=H",
+        "--Z2=H",
+        "--Rbond=1.4",
+        "--angstrom=0",
+        "--grid=4",
+        "--zexp=1",
+        "--primbas=5",
+        "--nnodes=8",
+        "--nelem=3",
+        "--Rmax=40",
+        "--lmax=4",
+        "--method=HF",
+        "--M=1",
+        "--restricted=1",
+        "--Bz=0.5",
+        "--casact=1",
+        "--casinact=0"
+      ]
+    },
+    {
+      "name": "diatomic-H2-hf-cas22-triplet-Bz",
+      "code": "diatomic",
+      "tags": [
+        "diatomic",
+        "unrestricted",
+        "hf",
+        "cas",
+        "reci",
+        "field"
+      ],
+      "_why": "Grid from diatomic_cbasis --thresh=6. triplet H2 (3Sigma_u+, sigma_g sigma_u) in a parallel magnetic field: CAS(2,2) in the triplet has one configuration, the high-spin SCF, so the energies must agree, including the spin Zeeman constant -(Bz/2) 2 M_S = -0.5.",
+      "args": [
+        "--Z1=H",
+        "--Z2=H",
+        "--Rbond=1.4",
+        "--angstrom=0",
+        "--grid=4",
+        "--zexp=1",
+        "--primbas=5",
+        "--nnodes=8",
+        "--nelem=3",
+        "--Rmax=40",
+        "--lmax=4",
+        "--method=HF",
+        "--M=3",
+        "--restricted=0",
+        "--Bz=0.5",
+        "--casact=2",
+        "--casinact=0",
+        "--casM=3",
+        "--casparity=u"
+      ]
+    },
+    {
+      "name": "diatomic-HeHp-hf-cas21-Ez",
+      "code": "diatomic",
+      "tags": [
+        "diatomic",
+        "restricted",
+        "hf",
+        "cas",
+        "reci",
+        "field"
+      ],
+      "_why": "Grid from diatomic_cbasis --thresh=6. HeH+ in an axial electric field: CAS(2,1) is the RHF wave function, so CASSCF must reproduce the SCF energy, which includes the nuclear-field constant (0.0365 here).",
+      "args": [
+        "--Z1=He",
+        "--Z2=H",
+        "--Rbond=1.46",
+        "--angstrom=0",
+        "--grid=4",
+        "--zexp=1",
+        "--primbas=5",
+        "--nnodes=8",
+        "--nelem=3",
+        "--Rmax=40",
+        "--lmax=6",
+        "--Q=1",
+        "--method=HF",
+        "--M=1",
+        "--restricted=1",
+        "--Ez=0.05",
+        "--casact=1",
+        "--casinact=0"
+      ]
     }
   ],
   "_invariants_comment": [
@@ -4969,6 +5068,33 @@
         "atomic-Be-pbe-cas24"
       ],
       "field": "casscf",
+      "tolerance": 1e-08
+    },
+    {
+      "name": "H2-hf-cas21-Bz-equals-scf",
+      "_why": "a one-configuration CAS is the SCF wave function, field terms included",
+      "cases": [
+        "diatomic-H2-hf-cas21-Bz:total",
+        "diatomic-H2-hf-cas21-Bz:casscf"
+      ],
+      "tolerance": 1e-08
+    },
+    {
+      "name": "H2-hf-cas22-triplet-Bz-equals-scf",
+      "_why": "a one-configuration CAS is the SCF wave function, field terms included",
+      "cases": [
+        "diatomic-H2-hf-cas22-triplet-Bz:total",
+        "diatomic-H2-hf-cas22-triplet-Bz:casscf"
+      ],
+      "tolerance": 1e-08
+    },
+    {
+      "name": "HeHp-hf-cas21-Ez-equals-scf",
+      "_why": "a one-configuration CAS is the SCF wave function, field terms included",
+      "cases": [
+        "diatomic-HeHp-hf-cas21-Ez:total",
+        "diatomic-HeHp-hf-cas21-Ez:casscf"
+      ],
       "tolerance": 1e-08
     }
   ]

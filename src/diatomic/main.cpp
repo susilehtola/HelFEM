@@ -1107,8 +1107,6 @@ int main(int argc, char **argv) {
 
   if (casact > 0) {
 #ifdef HELFEM_HAVE_RECI
-    if (Bz != 0.0)
-      throw std::logic_error("CASSCF with a magnetic field is not implemented.\n");
     // After --save, so that a CASSCF that fails or is killed still leaves
     // the SCF to restart from.
     // Start from the SCF density, whatever produced it; the accumulation
@@ -1128,7 +1126,8 @@ int main(int argc, char **argv) {
     // symmetrizing the RDMs, whatever symmetry the SCF was run in: the
     // exact solution has it, and imposing it keeps every density the CAS
     // builds m-mirror symmetric, which exchange() detects and exploits.
-    // A homonuclear molecule without a field has inversion symmetry as
+    // A homonuclear molecule without an electric field (a magnetic one
+    // along the axis keeps it) has inversion symmetry as
     // well, and the basis functions definite parity, so the blocks are then
     // per (m, parity): orbital parity stays exact, and the CI is solved in
     // one parity (--casparity), half the determinants of the M_L sector.
@@ -1138,13 +1137,34 @@ int main(int argc, char **argv) {
     const std::vector<helfem::Matrix> cSinvh =
         (csymm == symm) ? Sinvh : helfem::scf_driver::build_per_block_Sinvh(S, cdsym);
     basis.set_absm_symmetric(false);
-    const helfem::diatomic::basis::DiatomicCASEngine jk(basis, T + Vnuc + Vel);
+    // A field along the axis keeps M_L, and the magnetic one splits into
+    // a diamagnetic part, even in Bz, and a paramagnetic part, odd in Bz,
+    // which within each m block is exactly -(Bz/2) m S (cas_diatomic_test
+    // checks this). In the CI's M_L sector the paramagnetic part is
+    // therefore the constant -(Bz/2) M_L whatever the orbitals, and the
+    // spin Zeeman term the constant -(Bz/2)(nalpha - nbeta) = -(Bz/2) 2S at
+    // the CI's M_S = S. Only the diamagnetic part goes into the one-electron
+    // operator: with the paramagnetic one in it too, the +m and -m blocks
+    // would no longer be equivalent, and the CAS would silently lose the
+    // +m/-m images it ties and the reflection it imposes.
+    const helfem::Matrix Vdia = have_bfield
+        ? helfem::Matrix(0.5 * (Vmag + basis.Bz_field(-Bz)))
+        : helfem::Matrix::Zero(Nbf, Nbf);
+    const helfem::diatomic::basis::DiatomicCASEngine jk(basis, T + Vnuc + Vel + Vdia);
     helfem::cas::KokkosScope kokkos;
+    const helfem::cas::CASRequest creq = helfem::cas::request(parser, verbosity);
+    const double Ezeeman = -0.5 * Bz * (creq.ML + creq.twoS);
+    const double Efield = (have_efield ? Enucfield : 0.0) + Ezeeman;
+    if (have_efield || have_bfield) {
+      printf("Field constants added to the CASSCF energy: nuclear-field %.10f, "
+             "Zeeman -(Bz/2)(M_L + 2 M_S) %.10f\n",
+             have_efield ? Enucfield : 0.0, Ezeeman);
+      fflush(stdout);
+    }
     const helfem::cas::CASSCFResult cres = helfem::cas::casscf_from_scf(
         jk, S, P_scf, cdsym, cSinvh, basis.sym_labels(csymm), basis.sym_m(csymm),
-        basis.sym_parity(csymm), Ntot,
-        helfem::cas::request(parser, verbosity));
-    helfem::cas::print_total_energies(cres, Enucr);
+        basis.sym_parity(csymm), Ntot, creq);
+    helfem::cas::print_total_energies(cres, Enucr + Efield);
 #else
     throw std::logic_error("This HelFEM was built without reci, so --casact is "
                            "unavailable. Configure with -DHELFEM_WITH_RECI=ON.\n");

@@ -985,8 +985,6 @@ int main(int argc, char **argv) {
 
   if (casact > 0) {
 #ifdef HELFEM_HAVE_RECI
-    if (Bz != 0.0)
-      throw std::logic_error("CASSCF with a magnetic field is not implemented.\n");
     // After --save, so that a CASSCF that fails or is killed still leaves
     // the SCF to restart from.
     // Start from the SCF density, whatever produced it.
@@ -1002,12 +1000,28 @@ int main(int argc, char **argv) {
         (csymm == symm_eff) ? dsym : basis.sym_idx(csymm);
     const std::vector<helfem::Matrix> cSinvh =
         (csymm == symm_eff) ? Sinvh : helfem::scf_driver::build_per_block_Sinvh(S, cdsym);
-    const helfem::atomic::basis::AtomicCASEngine jk(basis, T + Vnuc + Vel + Vconf);
+    // A magnetic field along z, as in diatomic/main.cpp: within each m
+    // block the paramagnetic part of Bz_field is exactly -(Bz/2) m S, the
+    // constant -(Bz/2) M_L in the CI's sector, and the spin Zeeman term is
+    // -(Bz/2) 2S at M_S = S. Only the diamagnetic part, even in Bz and the
+    // same for +m and -m, goes into the one-electron operator, which keeps
+    // the +m/-m images the CAS ties.
+    const helfem::Matrix Vdia = have_bfield
+        ? helfem::Matrix(0.5 * (Vmag + basis.Bz_field(-Bz)))
+        : helfem::Matrix::Zero(Nbf, Nbf);
+    const helfem::atomic::basis::AtomicCASEngine jk(basis, T + Vnuc + Vel + Vconf + Vdia);
     helfem::cas::KokkosScope kokkos;
+    const helfem::cas::CASRequest creq = helfem::cas::request(parser, verbosity);
+    const double Ezeeman = -0.5 * Bz * (creq.ML + creq.twoS);
+    if (have_bfield) {
+      printf("Field constant added to the CASSCF energy: Zeeman -(Bz/2)(M_L + 2 M_S) %.10f\n",
+             Ezeeman);
+      fflush(stdout);
+    }
     const helfem::cas::CASSCFResult cres = helfem::cas::casscf_from_scf(
         jk, S, Pa_scf + Pb_scf, cdsym, cSinvh, basis.sym_labels(csymm), basis.sym_m(csymm), {}, Ntot,
-        helfem::cas::request(parser, verbosity));
-    helfem::cas::print_total_energies(cres, Enucr);
+        creq);
+    helfem::cas::print_total_energies(cres, Enucr + Ezeeman);
 #else
     throw std::logic_error("This HelFEM was built without reci, so --casact is "
                            "unavailable. Configure with -DHELFEM_WITH_RECI=ON.\n");
