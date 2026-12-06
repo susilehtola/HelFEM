@@ -138,6 +138,7 @@ namespace helfem {
 
     struct CASCI::Impl {
       size_t nact;
+      int nalpha, nbeta;
       // FourFold always: complex active orbitals lack (tu|vw) = (ut|vw), and
       // an EightFold declaration lets Knowles-Handy drop the antisymmetric
       // pair channel those integrals need. For real orbitals the channel
@@ -147,7 +148,7 @@ namespace helfem {
 
       Impl(int nact_, int na, int nb, const std::vector<int> & m, int ML,
            const std::vector<int> & parity, int gu)
-          : nact((size_t) nact_),
+          : nact((size_t) nact_), nalpha(na), nbeta(nb),
             solver((size_t) nact_, (size_t) na, (size_t) nb, na - nb,
                    reci::ERISymmetry::FourFold, solver_options(),
                    ml_sector(m, na, nb, ML, parity, gu)) {}
@@ -209,7 +210,18 @@ namespace helfem {
       if (c.size() != ndet())
         throw std::invalid_argument("CASCI::sigma: vector length is not ndet");
       std::vector<double> s(c.size());
-      impl_->builder().Hamiltonian(c.data(), s.data(), c.size());
+      impl_->builder();  // throws before the Hamiltonian is installed
+      // With nalpha == nbeta the target is a singlet (M_S = S), and its
+      // vectors are even under the alpha/beta transpose: reci then skips the
+      // beta same-spin pass and half of the opposite-spin one, as its own
+      // solver does. Off again on the way out, exception or not.
+      auto & b = impl_->solver.sigma_builder();
+      struct SpinFlip {
+        reci::CISigmaBuilder<double> & b;
+        ~SpinFlip() { b.set_spin_flip(false); }
+      } guard{b};
+      b.set_spin_flip(impl_->nalpha == impl_->nbeta, 1);
+      b.Hamiltonian(c.data(), s.data(), c.size());
       return s;
     }
 

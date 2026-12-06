@@ -182,14 +182,15 @@ int main() {
     // Two unrelated, unnormalized vectors. <L|H|R> = E_inactive <L|R>
     //   + sum D_tu h_tu + 1/2 sum d_tuvw (tu|vw), with D, d the TRANSITION
     // RDMs -- linear in each of L and R, so nothing assumes normalization.
-    const size_t nd = singlet.ndet();
-    std::vector<double> L(nd), R(nd);
-    for (size_t i = 0; i < nd; i++) {
-      L[i] = std::sin(1.0 + 0.7 * i);
-      R[i] = std::cos(0.3 + 1.3 * i);
+    // They are in the target spin, which sigma requires: with
+    // nalpha == nbeta it uses their alpha/beta transpose symmetry.
+    const size_t nc = singlet.ncsf();
+    std::vector<double> Lc(nc), Rc(nc);
+    for (size_t i = 0; i < nc; i++) {
+      Lc[i] = std::sin(1.0 + 0.7 * i);
+      Rc[i] = std::cos(0.3 + 1.3 * i);
     }
-    // sigma is the determinant-basis H, which contains every spin; L and R
-    // have components of all spins, and the identity holds for each.
+    const std::vector<double> L = singlet.to_det(Lc), R = singlet.to_det(Rc);
     const cas::RDMs r = singlet.rdms(L, R);
     double E = ah.E_inactive * dot(L, R) + ah.h_eff.cwiseProduct(r.D).sum();
     for (size_t i = 0; i < r.d.size(); i++) E += 0.5 * ah.eri[i] * r.d[i];

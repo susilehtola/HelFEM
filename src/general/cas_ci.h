@@ -126,6 +126,10 @@ namespace helfem {
 
       /// sigma = H c in the determinant basis, with E_inactive on the
       /// diagonal: the same H whose eigenvalue solve_ground returns.
+      /// c must lie in the target spin, i.e. be to_det of a CSF vector: for
+      /// nalpha == nbeta the sigma uses the alpha/beta transpose symmetry
+      /// such a vector has, which halves its cost, and a vector without it
+      /// gives a wrong sigma.
       std::vector<double> sigma(const std::vector<double> & c) const;
 
       /// Coefficients in the CSFs of the target spin <-> in determinants.
