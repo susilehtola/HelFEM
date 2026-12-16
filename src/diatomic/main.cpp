@@ -179,6 +179,9 @@ int main(int argc, char **argv) {
   const double Qzz    = parser.get<double>("Qzz");
   const double Bz     = parser.get<double>("Bz");
   const bool   readocc  = parser.get<bool>("readocc");
+  if (readocc && parser.get<bool>("fractionaloccupations"))
+    throw std::logic_error("--readocc fixes the block occupations, which "
+                           "--fractionaloccupations would optimize.\n");
   const int    iguess       = parser.get<int>("iguess");
   const std::string loadfile = parser.get<std::string>("load");
   const std::string savefile = parser.get<std::string>("save");
@@ -1000,6 +1003,9 @@ int main(int argc, char **argv) {
     sopt.otr.verbose = (verbosity >= 1) ? std::max(3, verbosity) : 0;
     sopt.exact_precond = parser.get<bool>("soprecond");
     sopt.fractional = parser.get<bool>("fractionaloccupations");
+    // --readocc chose the block occupations, often to study an excited
+    // configuration: keep them rather than re-occupying in aufbau order.
+    sopt.fixed_occupations = readocc;
     sopt.otr.stability = parser.get<bool>("stabilityanalysis");
     sopt.verbosity = verbosity;
 

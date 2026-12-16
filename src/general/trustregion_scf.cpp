@@ -547,10 +547,11 @@ namespace helfem {
           size_t btop, bnext;
           double emax, emin;
           if (integer_aufbau_violation(p, btop, bnext, emax, emin)) {
-            printf("WARNING: block %i is held full up to an orbital at % .6f, "
+            printf("%s: block %i is held full up to an orbital at % .6f, "
                    "above the empty orbital of block %i at % .6f.\n"
-                   "         The integer occupations are not aufbau.\n",
-                   (int)btop, emax, (int)bnext, emin);
+                   "         The integer occupations are not aufbau%s.\n",
+                   fixed_ ? "Note" : "WARNING", (int)btop, emax, (int)bnext,
+                   emin, fixed_ ? ", as the fixed occupations prescribe" : "");
             fflush(stdout);
           }
           continue;
@@ -1163,14 +1164,22 @@ namespace helfem {
       // from the reference needs refreshing after that: every solve opens
       // by adopting the reference at zero displacement.)
       const otr::Settings otrset = opts.otr;
+      if (opts.fixed_occupations && opts.fractional)
+        throw std::invalid_argument("Fixed occupations and fractional "
+                                    "occupations are mutually exclusive.\n");
       evaluate_reference();
       fractional_ = opts.fractional;
+      fixed_ = opts.fixed_occupations;
       if (!opts.fractional) {
         // Integer occupations from the start: a handover that spread
-        // charge over degenerate orbitals is re-occupied whole.
+        // charge over degenerate orbitals is re-occupied whole. Fixed
+        // occupations must already be whole.
         bool integer = true;
         for (size_t b = 0; b < nblock(); b++)
           integer = integer && std::abs(q_[b] - std::round(q_[b])) <= occ_tol;
+        if (!integer && opts.fixed_occupations)
+          throw std::invalid_argument("Fixed occupations must be whole "
+                                      "numbers of electrons per block.\n");
         if (!integer && aufbau_integer(opts.verbosity))
           evaluate_reference();
       }
@@ -1361,8 +1370,9 @@ namespace helfem {
           best_conv_U = U_;
           best_conv_q = q_;
         }
+        // Fixed occupations are the user's choice, aufbau or not.
         if (kkt_ready && (opts.fractional ? release_kkt_violation(opts.verbosity)
-                                          : aufbau_integer(opts.verbosity))) {
+                          : !opts.fixed_occupations && aufbau_integer(opts.verbosity))) {
           std::vector<helfem::Matrix> U = U_;
           std::vector<double> q = q_;
           adopt(U, q, nullptr, nullptr);

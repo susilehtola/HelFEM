@@ -899,6 +899,19 @@
       "_iterations": 31,
       "_seconds": 1.4,
       "total": -1503.2111233187
+    },
+    "atomic-Ne-2p5-3s-hf-secondorder": {
+      "Coulomb": 61.4108803355,
+      "Exx": -11.7360835864,
+      "XC": 0.0,
+      "_converged": true,
+      "_iterations": 10,
+      "_seconds": 14.1,
+      "err": 6.8,
+      "kinetic": 127.9904574532,
+      "nel_err": 6.8e-10,
+      "nuclear": -305.6557116582,
+      "total": -127.9904574559
     }
   },
   "metadata": {
