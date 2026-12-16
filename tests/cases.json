@@ -1609,6 +1609,35 @@
       }
     },
     {
+      "name": "atomic-Ne-2p5-3s-hf-secondorder",
+      "code": "atomic",
+      "tags": [
+        "configuration",
+        "open-shell",
+        "hf",
+        "secondorder",
+        "frozen-occupations",
+        "ci"
+      ],
+      "_why": "excited 2p5 3s configuration pinned by --readocc: the empty beta p+ orbital lies below the occupied 3s, so an aufbau re-occupation would fall to the ground state 0.56 Eh lower",
+      "args": [
+        "--Z=Ne",
+        "--nela=5",
+        "--nelb=5",
+        "--restricted=0",
+        "--lmax=1",
+        "--mmax=1",
+        "--nelem=5",
+        "--method=HF",
+        "--symmetry=2",
+        "--readocc=1",
+        "--secondorder=1"
+      ],
+      "input_files": {
+        "occs.dat": "3 2 0 0\n1 1 1 -1\n1 1 1 0\n0 1 1 1\n"
+      }
+    },
+    {
       "name": "atomic-Be-field-Ez-pos",
       "code": "atomic",
       "tags": [

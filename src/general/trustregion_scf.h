@@ -172,6 +172,14 @@ namespace helfem {
       /// different blocks (Fe's 4s and 3d) needs, and also what makes it a
       /// different problem from an integer-occupation calculation.
       bool fractional = false;
+      /// Keep the electron count of every block as handed over: the
+      /// occupations were chosen by the user (--readocc), typically to
+      /// study an excited configuration, so a converged pass that is not
+      /// aufbau is the answer, not a pattern to re-occupy. Only the
+      /// orbitals are optimized, each block filled in orbital order.
+      /// Incompatible with fractional, whose block fillings are
+      /// parameters.
+      bool fixed_occupations = false;
       /// Output detail
       int verbosity = 5;
     };
@@ -261,6 +269,8 @@ namespace helfem {
       /// Options::fractional of the current run: whether a partly filled
       /// orbital makes its block a free occupation coordinate
       bool fractional_ = false;
+      /// Options::fixed_occupations of the current run
+      bool fixed_ = false;
       /// Ceiling on Hessian-vector products WITHIN one macroiteration,
       /// and whether it was hit
       size_t hess_budget_ = 0;

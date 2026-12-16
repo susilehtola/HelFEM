@@ -155,6 +155,14 @@ decides what the occupations are.
   degenerate shells in different blocks needs, and it is a different
   problem from an integer calculation, not a better solver for the same
   one.
+- **`--readocc`: fixed occupations.** In `atomic` and `diatomic` the block
+  counts from `occs.dat` are kept through the second-order phase, so a
+  non-aufbau converged pass is the answer, not a pattern to re-occupy, and
+  the final "not aufbau" line is a note rather than a warning. This is
+  how an excited configuration is optimized: Ne 2p^5 3s at `--symmetry=2`
+  stays at -127.9904574559, where the aufbau re-occupation used to drop
+  it 0.56 Eh to the ground state. Each block is still filled in orbital
+  order, and `--fractionaloccupations` is refused alongside it.
 
 `--stabilityanalysis=1` runs OpenTrustRegion's stability analysis whenever the
 second-order phase converges. The analysis covers the orbital rotations
