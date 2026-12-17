@@ -251,8 +251,23 @@ namespace helfem {
       std::vector<Eigen::Index> active_;
       /// Reference Fock matrices in the MO basis
       std::vector<helfem::Matrix> F_;
+      /// Reference FEM densities (reused by every Hessian-vector product
+      /// at this reference instead of rebuilding them on every microiteration)
+      helfem::Cube P_;
       /// Reference energy
       double energy_ = 0.0;
+
+      /// Cached trial evaluation from cb.objective(x): when OpenTrustRegion
+      /// accepts a trial step it immediately calls cb.update(x) with the
+      /// identical x, so reusing (U, q, P, F, energy) avoids duplicating an
+      /// entire apply_kappa + density + Fock build on every accepted step.
+      bool cached_obj_valid_ = false;
+      helfem::Vector cached_x_;
+      std::vector<helfem::Matrix> cached_U_;
+      std::vector<double> cached_q_;
+      helfem::Cube cached_P_;
+      helfem::Cube cached_F_;
+      double cached_energy_ = 0.0;
 
       /// Parameter layout: rotation pairs of each block, and the offset
       /// of that block's parameters in the flat vector
@@ -349,18 +364,26 @@ namespace helfem {
       bool integer_aufbau_violation(size_t p, size_t &btop, size_t &bnext,
                                     double &emax, double &emin) const;
       /// Adopt a point: recompute C_, F_, the energy, and the gradient
-      /// and Hessian data that go with them
+      /// and Hessian data that go with them. If precomputed_F / precomputed_P
+      /// are non-null (from a cached cb.objective evaluation whose U is
+      /// already orthonormal), skip the duplicate Fock build.
       void adopt(const std::vector<helfem::Matrix> &U,
-                 const std::vector<double> &q, double *grad, double *h_diag);
+                 const std::vector<double> &q, double *grad, double *h_diag,
+                 const helfem::Cube *precomputed_P = nullptr,
+                 const helfem::Cube *precomputed_F = nullptr,
+                 double precomputed_energy = 0.0);
       /// Gradient at the reference
       void gradient(double *g) const;
       /// Hessian-vector products for a batch of trial vectors
       void hessian(const std::vector<helfem::Vector> &X,
                    std::vector<helfem::Vector> &HX) const;
-      /// The exact occupation block, n_blocks x n_blocks
-      helfem::Matrix occupation_hessian() const;
-      /// Build the exactly treated subspace and factor it
-      void build_exact_subspace();
+      /// The exact occupation block restricted to `blocks`,
+      /// blocks.size() x blocks.size()
+      helfem::Matrix occupation_hessian(const std::vector<size_t> &blocks) const;
+      /// Factor the exactly treated occupation subspace directly from the
+      /// already-computed occupation Hessian (no redundant hessian() calls).
+      void build_exact_subspace(const helfem::Matrix &Hqq_free,
+                                const std::vector<size_t> &free_blocks);
       /// Apply the preconditioner: exact inverse inside the subspace,
       /// level-shifted diagonal outside it
       void precondition(const double *r, double mu, double *out) const;

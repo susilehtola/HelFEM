@@ -84,6 +84,14 @@ namespace helfem {
         void update_density(const std::vector<helfem::Matrix> & P);
         /// Update values of density, unrestricted calculation
         void update_density(const std::vector<helfem::Matrix> & Pa, const std::vector<helfem::Matrix> & Pb);
+        /// Fast radial-only overloads taking pre-summed Prad = sum_l P[l]
+        /// (and optionally Pl = sum_l l(l+1) P[l] when do_tau is true).
+        void update_density_rad(const helfem::Matrix & Prad,
+                                const helfem::Matrix * Pl = nullptr);
+        void update_density_rad(const helfem::Matrix & Pa,
+                                const helfem::Matrix & Pb,
+                                const helfem::Matrix * Pal = nullptr,
+                                const helfem::Matrix * Pbl = nullptr);
 
         /// Evaluate the density of a *second* density matrix on the
         /// current element grid and return it in the rho layout, leaving
@@ -128,6 +136,23 @@ namespace helfem {
                                   helfem::Matrix & drho,
                                   helfem::Matrix & dgrho,
                                   helfem::Matrix & dtau) const;
+        /// Fast radial-only perturbed fields taking pre-summed dPrad (and
+        /// optional dPl when do_tau is true).
+        void eval_response_fields_rad(const helfem::Matrix & dPrad,
+                                      const helfem::Matrix * dPl,
+                                      helfem::Matrix & drho,
+                                      helfem::Matrix & dgrho,
+                                      helfem::Matrix & dtau) const;
+        void eval_response_fields_rad(const helfem::Matrix & dPa,
+                                      const helfem::Matrix & dPb,
+                                      const helfem::Matrix * dPal,
+                                      const helfem::Matrix * dPbl,
+                                      helfem::Matrix & drho,
+                                      helfem::Matrix & dgrho,
+                                      helfem::Matrix & dtau) const;
+        /// Drop cached libxc handles on a snapshot copy used only for
+        /// read-only kernel contraction across perturbations.
+        void clear_functional_cache() { funcs.clear(); }
 
         // compute_Nel() is inherited from DFTGridWorkerBase.
         // init_xc / compute_xc / eval_Exc / zero_Exc are inherited
@@ -144,6 +169,13 @@ namespace helfem {
         void eval_Fxc(std::vector<helfem::Matrix> & H) const;
         /// Evaluate Fock matrix, unrestricted calculation
         void eval_Fxc(std::vector<helfem::Matrix> & Ha, std::vector<helfem::Matrix> & Hb, bool beta=true) const;
+        /// Fast radial-only Fock accumulation into H0 (l-independent part)
+        /// and optional Hl (coefficient of l(l+1), populated only for tau-mGGA).
+        void eval_Fxc_rad(helfem::Matrix & H0, helfem::Matrix * Hl = nullptr) const;
+        void eval_Fxc_rad(helfem::Matrix & Ha0, helfem::Matrix & Hb0,
+                          helfem::Matrix * Hal = nullptr,
+                          helfem::Matrix * Hbl = nullptr,
+                          bool beta = true) const;
       };
 
       /// Wrapper routine
@@ -151,6 +183,11 @@ namespace helfem {
       private:
         /// Pointer to basis set
         const helfem::sadatom::basis::TwoDBasis * basp;
+        /// Persistent per-thread workers so libxc functional handles are
+        /// initialized once per thread instead of on every Fock/response build.
+        mutable std::vector<DFTGridWorker> workers_;
+        /// Ensure workers_ has one entry per OpenMP thread (call serially).
+        void ensure_workers() const;
 
       public:
         /// Fill the basis set's quadrature-value cache for the orders the
@@ -196,6 +233,51 @@ namespace helfem {
         /// Unrestricted counterpart; alpha and beta perturbations are
         /// batched together because the kernel mixes the spin channels.
         void eval_Fxc_response(int x_func, const helfem::Vector & x_pars, int c_func, const helfem::Vector & c_pars, const helfem::Cube & Pa, const helfem::Cube & Pb, const std::vector<helfem::Cube> & dPa, const std::vector<helfem::Cube> & dPb, std::vector<helfem::Cube> & dHa, std::vector<helfem::Cube> & dHb, double thr);
+
+        /// Fast radial-only XC build: takes pre-summed Prad = sum_l P[l]
+        /// (and optional Pl = sum_l l(l+1) P[l] for tau-mGGA) and returns the
+        /// l-independent potential matrix H0 (and optional Hl for tau-mGGA).
+        void eval_Fxc_rad(int x_func, const helfem::Vector & x_pars,
+                          int c_func, const helfem::Vector & c_pars,
+                          const helfem::Matrix & Prad,
+                          const helfem::Matrix * Pl,
+                          helfem::Matrix & H0, helfem::Matrix * Hl,
+                          double & Exc, double & Nel, double thr);
+        void eval_Fxc_rad(int x_func, const helfem::Vector & x_pars,
+                          int c_func, const helfem::Vector & c_pars,
+                          const helfem::Matrix & Pa, const helfem::Matrix & Pb,
+                          const helfem::Matrix * Pal, const helfem::Matrix * Pbl,
+                          helfem::Matrix & Ha0, helfem::Matrix & Hb0,
+                          helfem::Matrix * Hal, helfem::Matrix * Hbl,
+                          double & Exc, double & Nel, bool beta, double thr);
+
+        /// Fast radial-only XC response: takes pre-summed reference and
+        /// perturbed radial densities and returns one response matrix per
+        /// perturbation (plus optional l(l+1) matrix for tau-mGGA).
+        void eval_Fxc_response_rad(int x_func, const helfem::Vector & x_pars,
+                                   int c_func, const helfem::Vector & c_pars,
+                                   const helfem::Matrix & Prad,
+                                   const helfem::Matrix * Pl,
+                                   const std::vector<helfem::Matrix> & dPrad,
+                                   const std::vector<helfem::Matrix> * dPl,
+                                   std::vector<helfem::Matrix> & dH0,
+                                   std::vector<helfem::Matrix> * dHl,
+                                   double thr);
+        void eval_Fxc_response_rad(int x_func, const helfem::Vector & x_pars,
+                                   int c_func, const helfem::Vector & c_pars,
+                                   const helfem::Matrix & Pa,
+                                   const helfem::Matrix & Pb,
+                                   const helfem::Matrix * Pal,
+                                   const helfem::Matrix * Pbl,
+                                   const std::vector<helfem::Matrix> & dPa,
+                                   const std::vector<helfem::Matrix> & dPb,
+                                   const std::vector<helfem::Matrix> * dPal,
+                                   const std::vector<helfem::Matrix> * dPbl,
+                                   std::vector<helfem::Matrix> & dHa0,
+                                   std::vector<helfem::Matrix> & dHb0,
+                                   std::vector<helfem::Matrix> * dHal,
+                                   std::vector<helfem::Matrix> * dHbl,
+                                   double thr);
 
       };
 

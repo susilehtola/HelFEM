@@ -566,7 +566,7 @@ int main(int argc, char **argv) {
 
     auto scatter = [&](helfem::Matrix & dest, const helfem::Cube & blocks, size_t b) {
       const std::vector<Eigen::Index> & idx = dsym[b % nsym];
-      if (!idx.empty()) dest(idx, idx) += blocks[b];
+      if (!idx.empty() && blocks[b].size() > 0) dest(idx, idx) += blocks[b];
     };
 
     // Reference densities, in the same layout fock_fem builds them.

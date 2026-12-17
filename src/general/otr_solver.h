@@ -16,6 +16,7 @@
 #define HELFEM_OTR_SOLVER_H
 
 #include <functional>
+#include <stdexcept>
 #include <string>
 
 namespace helfem {
@@ -119,6 +120,18 @@ namespace helfem {
       /// eigenvalue it found?
       bool stability_checked = false;
       double min_eigval = 0.0;
+    };
+
+    /// Error thrown by solve() when OpenTrustRegion returns a nonzero
+    /// error code. Exposes the library's OOEE code (e.g. 102 = solver
+    /// macroiteration limit reached) so callers can distinguish running
+    /// out of macroiterations from a subspace / saddle failure.
+    class Error : public std::runtime_error {
+      int code_;
+    public:
+      Error(int code, const std::string & msg)
+          : std::runtime_error(msg), code_(code) {}
+      int code() const { return code_; }
     };
 
     /// Was HelFEM built against OpenTrustRegion?

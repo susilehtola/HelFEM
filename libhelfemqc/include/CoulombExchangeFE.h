@@ -312,39 +312,47 @@ namespace helfem {
         const Eigen::Index Nrad = (Eigen::Index) radial.Nbf();
         const helfem::Mat<T> & P_E = P_FE;
         helfem::Mat<T> J_E = helfem::Mat<T>::Zero(Nrad, Nrad);
+        if (Nel == 0)
+          return J_E;
+
+        // O(Nel) prefix/suffix accumulation of the disjoint multipole
+        // moments: element iel receives sum_{jel < iel} jsmall(jel) * r_big(iel)
+        // plus sum_{jel > iel} jbig(jel) * r_small(iel).
+        std::vector<T> jsmall(Nel, T(0)), jbig(Nel, T(0));
         for (size_t jel = 0; jel < Nel; ++jel) {
           size_t jfirst, jlast;
           radial.idx(jel, jfirst, jlast);
           const Eigen::Index Nj = (Eigen::Index)(jlast - jfirst + 1);
-          const helfem::Mat<T> Psub =
+          const auto Psub =
               P_E.block((Eigen::Index) jfirst, (Eigen::Index) jfirst, Nj, Nj);
-          const T jsmall = (r_small(jel) * Psub).trace();
+          jsmall[jel] = r_small(jel).cwiseProduct(Psub.transpose()).sum();
           // r_big is undefined on the innermost element -- see the note in
           // compute_disjoint_radial_integrals. It is only ever needed as the
-          // OUTER element of a disjoint pair, i.e. when some iel < jel
-          // exists, so jel == 0 must not touch it. The loop below that
-          // consumes jbig is empty at jel == 0 anyway.
-          const T jbig   = (jel > 0) ? T((r_big(jel) * Psub).trace()) : T(0);
-          for (size_t iel = 0; iel < jel; ++iel) {
-            size_t ifirst, ilast;
-            radial.idx(iel, ifirst, ilast);
-            const Eigen::Index Ni = (Eigen::Index)(ilast - ifirst + 1);
-            J_E.block((Eigen::Index) ifirst, (Eigen::Index) ifirst, Ni, Ni)
-                += jbig * r_small(iel);
-          }
-          for (size_t iel = jel + 1; iel < Nel; ++iel) {
-            size_t ifirst, ilast;
-            radial.idx(iel, ifirst, ilast);
-            const Eigen::Index Ni = (Eigen::Index)(ilast - ifirst + 1);
-            J_E.block((Eigen::Index) ifirst, (Eigen::Index) ifirst, Ni, Ni)
-                += jsmall * r_big(iel);
-          }
-          // In-element 4-index contribution: J_sub = twoe * vec(Psub),
-          // then reshape back to Nj x Nj.
-          const Eigen::Map<const helfem::Vec<T>> Psub_v(Psub.data(), Nj * Nj);
-          const helfem::Vec<T> Jsub_v = twoe_in_element(jel) * Psub_v;
-          J_E.block((Eigen::Index) jfirst, (Eigen::Index) jfirst, Nj, Nj)
-              += Eigen::Map<const helfem::Mat<T>>(Jsub_v.data(), Nj, Nj);
+          // OUTER element of a disjoint pair, so jel == 0 must not touch it.
+          if (jel > 0)
+            jbig[jel] = r_big(jel).cwiseProduct(Psub.transpose()).sum();
+        }
+        std::vector<T> pref_small(Nel, T(0)), suff_big(Nel, T(0));
+        for (size_t iel = 1; iel < Nel; ++iel)
+          pref_small[iel] = pref_small[iel - 1] + jsmall[iel - 1];
+        for (size_t iel = Nel - 1; iel-- > 0;)
+          suff_big[iel] = suff_big[iel + 1] + jbig[iel + 1];
+
+        for (size_t iel = 0; iel < Nel; ++iel) {
+          size_t ifirst, ilast;
+          radial.idx(iel, ifirst, ilast);
+          const Eigen::Index Ni = (Eigen::Index)(ilast - ifirst + 1);
+          const helfem::Mat<T> Psub =
+              P_E.block((Eigen::Index) ifirst, (Eigen::Index) ifirst, Ni, Ni);
+          const Eigen::Map<const helfem::Vec<T>> Psub_v(Psub.data(), Ni * Ni);
+          const helfem::Vec<T> Jsub_v = twoe_in_element(iel) * Psub_v;
+          auto Jblk =
+              J_E.block((Eigen::Index) ifirst, (Eigen::Index) ifirst, Ni, Ni);
+          Jblk += Eigen::Map<const helfem::Mat<T>>(Jsub_v.data(), Ni, Ni);
+          if (iel + 1 < Nel)
+            Jblk += suff_big[iel] * r_small(iel);
+          if (iel > 0)
+            Jblk += pref_small[iel] * r_big(iel);
         }
         return J_E;
       }
@@ -440,43 +448,53 @@ namespace helfem {
         const Eigen::Index Nrad = (Eigen::Index) radial.Nbf();
         const helfem::Mat<T> & P_E = P_FE;
         helfem::Mat<T> J_E = helfem::Mat<T>::Zero(Nrad, Nrad);
+        if (Nel == 0)
+          return J_E;
+
+        // O(Nel) prefix/suffix accumulation of the disjoint multipole
+        // moments: element iel receives sum_{jel < iel} jsmall(jel) * r_big(iel)
+        // plus sum_{jel > iel} jbig(jel) * r_small(iel).
+        std::vector<T> jsmall(Nel, T(0)), jbig(Nel, T(0));
         for (size_t jel = 0; jel < Nel; ++jel) {
           size_t jfirst, jlast;
           radial.idx(jel, jfirst, jlast);
           const Eigen::Index Nj = (Eigen::Index)(jlast - jfirst + 1);
-          const helfem::Mat<T> Psub =
+          const auto Psub =
               P_E.block((Eigen::Index) jfirst, (Eigen::Index) jfirst, Nj, Nj);
-          const T jsmall = (r_small(jel) * Psub).trace();
+          jsmall[jel] = r_small(jel).cwiseProduct(Psub.transpose()).sum();
           // r_big is undefined on the innermost element -- see the note in
           // compute_disjoint_radial_integrals. It is only ever needed as the
-          // OUTER element of a disjoint pair, i.e. when some iel < jel
-          // exists, so jel == 0 must not touch it. The loop below that
-          // consumes jbig is empty at jel == 0 anyway.
-          const T jbig   = (jel > 0) ? T((r_big(jel) * Psub).trace()) : T(0);
-          for (size_t iel = 0; iel < jel; ++iel) {
-            size_t ifirst, ilast;
-            radial.idx(iel, ifirst, ilast);
-            const Eigen::Index Ni = (Eigen::Index)(ilast - ifirst + 1);
-            J_E.block((Eigen::Index) ifirst, (Eigen::Index) ifirst, Ni, Ni)
-                += jbig * r_small(iel);
-          }
-          for (size_t iel = jel + 1; iel < Nel; ++iel) {
-            size_t ifirst, ilast;
-            radial.idx(iel, ifirst, ilast);
-            const Eigen::Index Ni = (Eigen::Index)(ilast - ifirst + 1);
-            J_E.block((Eigen::Index) ifirst, (Eigen::Index) ifirst, Ni, Ni)
-                += jsmall * r_big(iel);
-          }
+          // OUTER element of a disjoint pair, so jel == 0 must not touch it.
+          if (jel > 0)
+            jbig[jel] = r_big(jel).cwiseProduct(Psub.transpose()).sum();
+        }
+        std::vector<T> pref_small(Nel, T(0)), suff_big(Nel, T(0));
+        for (size_t iel = 1; iel < Nel; ++iel)
+          pref_small[iel] = pref_small[iel - 1] + jsmall[iel - 1];
+        for (size_t iel = Nel - 1; iel-- > 0;)
+          suff_big[iel] = suff_big[iel + 1] + jbig[iel + 1];
+
+        for (size_t iel = 0; iel < Nel; ++iel) {
+          size_t ifirst, ilast;
+          radial.idx(iel, ifirst, ilast);
+          const Eigen::Index Ni = (Eigen::Index)(ilast - ifirst + 1);
+          const helfem::Mat<T> Psub =
+              P_E.block((Eigen::Index) ifirst, (Eigen::Index) ifirst, Ni, Ni);
           // Factored in-element contribution.
           //   J_{ab} = Sum_p L(ab, p) . <L_p, P>
           // with the (ab) pair packed column-major (a-fast, b-slow) so
           // vec(P) (Eigen also column-major) matches L's row layout.
-          const helfem::Mat<T> & L = twoe_chol_J(jel);
-          const Eigen::Map<const helfem::Vec<T>> Psub_v(Psub.data(), Nj * Nj);
+          const helfem::Mat<T> & L = twoe_chol_J(iel);
+          const Eigen::Map<const helfem::Vec<T>> Psub_v(Psub.data(), Ni * Ni);
           const helfem::Vec<T> scalars = L.transpose() * Psub_v;  // length r
-          const helfem::Vec<T> Jsub_v  = L * scalars;             // length Nj^2
-          J_E.block((Eigen::Index) jfirst, (Eigen::Index) jfirst, Nj, Nj)
-              += Eigen::Map<const helfem::Mat<T>>(Jsub_v.data(), Nj, Nj);
+          const helfem::Vec<T> Jsub_v  = L * scalars;             // length Ni^2
+          auto Jblk =
+              J_E.block((Eigen::Index) ifirst, (Eigen::Index) ifirst, Ni, Ni);
+          Jblk += Eigen::Map<const helfem::Mat<T>>(Jsub_v.data(), Ni, Ni);
+          if (iel + 1 < Nel)
+            Jblk += suff_big[iel] * r_small(iel);
+          if (iel > 0)
+            Jblk += pref_small[iel] * r_big(iel);
         }
         return J_E;
       }

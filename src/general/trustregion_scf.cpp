@@ -20,10 +20,22 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#ifdef EIGEN_USE_BLAS
+extern "C" {
+void dsyevd_(const char *jobz, const char *uplo, const int *n, double *a,
+             const int *lda, double *w, double *work, const int *lwork,
+             int *iwork, const int *liwork, int *info);
+}
+#endif
 
 namespace helfem {
   namespace trscf {
@@ -37,6 +49,49 @@ namespace helfem {
       /// Floor on |lambda - mu| in the preconditioner, matching
       /// OpenTrustRegion's own precond_floor.
       const double precond_floor = 1e-10;
+
+      /// Fast thread-safe symmetric eigendecomposition (ascending eigenvalues).
+      /// Uses LAPACK's divide-and-conquer dsyevd_ when LP64 LAPACK is linked
+      /// (EIGEN_USE_BLAS), which is ~1.75x faster than Eigen's QR solver
+      /// serially and ~9.6x faster when parallelized across blocks.
+      void sym_eig(const helfem::Matrix &A, helfem::Vector &evals,
+                   helfem::Matrix &evecs) {
+        const Eigen::Index n = A.rows();
+        if (n == 0) {
+          evals.resize(0);
+          evecs.resize(0, 0);
+          return;
+        }
+        if (n == 1) {
+          evals = helfem::Vector::Constant(1, A(0, 0));
+          evecs = helfem::Matrix::Ones(1, 1);
+          return;
+        }
+#ifdef EIGEN_USE_BLAS
+        evecs = A;
+        evals.resize(n);
+        const char jobz = 'V', uplo = 'L';
+        const int ni = (int)n;
+        int lwork = -1, liwork = -1, info = 0;
+        double wkopt = 0.0;
+        int iwkopt = 0;
+        dsyevd_(&jobz, &uplo, &ni, evecs.data(), &ni, evals.data(), &wkopt,
+                &lwork, &iwkopt, &liwork, &info);
+        if (info == 0) {
+          lwork = std::max(1, (int)wkopt);
+          liwork = std::max(1, iwkopt);
+          std::vector<double> work((size_t)lwork);
+          std::vector<int> iwork((size_t)liwork);
+          dsyevd_(&jobz, &uplo, &ni, evecs.data(), &ni, evals.data(),
+                  work.data(), &lwork, iwork.data(), &liwork, &info);
+          if (info == 0)
+            return;
+        }
+#endif
+        Eigen::SelfAdjointEigenSolver<helfem::Matrix> es(A);
+        evals = es.eigenvalues();
+        evecs = es.eigenvectors();
+      }
 
       /// exp(A) for a real antisymmetric A. i*A is Hermitian, so
       /// diagonalizing it exponentiates the eigenvalues exactly and the
@@ -63,50 +118,77 @@ namespace helfem {
       ///
       /// That support means kappa has rank at most 2m: its range lies in
       /// span{e_0..e_{m-1}} plus the virtual part of its first m columns.
-      /// Projecting onto an orthonormal basis Q of those 2m directions
-      /// turns the exponential into a 2m x 2m problem,
-      /// exp(kappa) = I + Q (exp(Q'kappa Q) - I) Q', which costs O(n^2 m)
-      /// instead of the O(n^3) a dense exponential would -- and this is
-      /// called once per block per objective evaluation, so the
-      /// difference is the difference between a usable optimizer and an
-      /// unusable one.
+      /// Projecting onto an orthonormal basis Q = [I_m, 0; 0, Zq] of those 2m
+      /// directions turns the exponential into a 2m x 2m problem,
+      /// exp(kappa) = I + Q (exp(Q'kappa Q) - I) Q', computed directly from
+      /// the thin QR factor without forming Q or multiplying dense n x n
+      /// matrices -- O(n^2 m) instead of O(n^3).
       helfem::Matrix apply_kappa(const helfem::Matrix &U,
                                  const helfem::Matrix &kappa, Eigen::Index m) {
         const Eigen::Index n = kappa.rows();
-        if (kappa.cwiseAbs().maxCoeff() == 0.0)
+        if (m <= 0 || kappa.cwiseAbs().maxCoeff() == 0.0)
           return U;
         if (2 * m >= n)
           // The projection would not shrink anything.
           return U * expm_skew(kappa);
 
+        const Eigen::Index nv = n - m;
         // Orthonormal basis of the virtual part of the first m columns.
-        Eigen::HouseholderQR<helfem::Matrix> qr(kappa.bottomLeftCorner(n - m, m));
+        const auto Kvo = kappa.bottomLeftCorner(nv, m);
+        Eigen::HouseholderQR<helfem::Matrix> qr(Kvo);
         const helfem::Matrix Zq =
-            qr.householderQ() * helfem::Matrix::Identity(n - m, m);
+            qr.householderQ() * helfem::Matrix::Identity(nv, m);
+        const helfem::Matrix B = Zq.transpose() * Kvo; // m x m
 
-        helfem::Matrix Q = helfem::Matrix::Zero(n, 2 * m);
-        Q.topLeftCorner(m, m) = helfem::Matrix::Identity(m, m);
-        Q.bottomRightCorner(n - m, m) = Zq;
-
-        helfem::Matrix kt = Q.transpose() * kappa * Q;
-        // Antisymmetrize away the roundoff, so expm_skew's Hermitian
-        // eigensolver sees exactly what it expects.
+        helfem::Matrix kt = helfem::Matrix::Zero(2 * m, 2 * m);
+        kt.topLeftCorner(m, m) = kappa.topLeftCorner(m, m);
+        kt.bottomLeftCorner(m, m) = B;
+        kt.topRightCorner(m, m) = -B.transpose();
+        // Antisymmetrize away roundoff so expm_skew's Hermitian eigensolver
+        // sees an exact skew-symmetric matrix.
         kt = 0.5 * (kt - kt.transpose());
         helfem::Matrix E = expm_skew(kt);
         E.diagonal().array() -= 1.0;
 
-        return U + (U * Q) * E * Q.transpose();
+        // U * Q = [U_occ, U_vir * Zq]
+        helfem::Matrix UQ(n, 2 * m);
+        UQ.leftCols(m) = U.leftCols(m);
+        UQ.rightCols(m).noalias() = U.rightCols(nv) * Zq;
+        const helfem::Matrix W = UQ * E; // n x 2m
+
+        helfem::Matrix out = U;
+        out.leftCols(m).noalias() += W.leftCols(m);
+        out.rightCols(nv).noalias() += W.rightCols(m) * Zq.transpose();
+        return out;
       }
 
       /// Symmetric (Loewdin) reorthonormalization, to stop the reference
       /// orbitals drifting off the orthogonal manifold over many
-      /// macroiterations of rounded exponentials.
-      void reorthonormalize(helfem::Matrix &U) {
+      /// macroiterations of rounded exponentials. Returns true if U was
+      /// modified; skips when already orthonormal to <1e-13 and uses a
+      /// single quadratically convergent Newton-Schulz step when drift is
+      /// small (<1e-7), avoiding a full O(n^3) eigensolve on every macro step.
+      bool reorthonormalize(helfem::Matrix &U) {
+        const Eigen::Index n = U.cols();
+        if (n == 0)
+          return false;
         const helfem::Matrix S = U.transpose() * U;
-        Eigen::SelfAdjointEigenSolver<helfem::Matrix> es(S);
-        const helfem::Vector isq = es.eigenvalues().array().rsqrt();
-        U = U * (es.eigenvectors() * isq.asDiagonal() *
-                 es.eigenvectors().transpose());
+        const double err =
+            (S - helfem::Matrix::Identity(n, n)).cwiseAbs().maxCoeff();
+        if (err < 1e-13)
+          return false;
+        if (err < 1e-7) {
+          helfem::Matrix M = -S;
+          M.diagonal().array() += 3.0;
+          U = (0.5 * (U * M)).eval();
+          return true;
+        }
+        helfem::Vector evals;
+        helfem::Matrix evecs;
+        sym_eig(S, evals, evecs);
+        const helfem::Vector isq = evals.array().rsqrt();
+        U = U * (evecs * isq.asDiagonal() * evecs.transpose());
+        return true;
       }
 
 
@@ -464,11 +546,11 @@ namespace helfem {
       // would move the density under an energy that no longer matches.
       std::vector<helfem::Matrix> W(nblock());
       std::vector<helfem::Vector> eps(nblock());
-      for (size_t b = 0; b < nblock(); b++) {
-        Eigen::SelfAdjointEigenSolver<helfem::Matrix> es(F_[b]);
-        W[b] = es.eigenvectors();
-        eps[b] = es.eigenvalues();
-      }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+      for (size_t b = 0; b < nblock(); b++)
+        sym_eig(F_[b], eps[b], W[b]);
 
       std::vector<double> q(nblock(), 0.0);
       for (size_t p = 0; p < pblocks_.size(); p++) {
@@ -509,6 +591,9 @@ namespace helfem {
             printf("  block %i: %.6f -> %.6f electrons\n", (int)b, q_[b], q[b]);
         fflush(stdout);
       }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
       for (size_t b = 0; b < nblock(); b++)
         U_[b] = U_[b] * W[b];
       q_ = q;
@@ -650,9 +735,13 @@ namespace helfem {
                              const std::vector<double> &dq,
                              std::vector<helfem::Matrix> &U,
                              std::vector<double> &q) const {
-      U.resize(nblock());
-      q.resize(nblock());
-      for (size_t b = 0; b < nblock(); b++) {
+      const size_t nb = nblock();
+      U.resize(nb);
+      q.resize(nb);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+      for (size_t b = 0; b < nb; b++) {
         U[b] = apply_kappa(U_[b], kappa[b], active_[b] + 1);
         q[b] = q_[b] + dq[b];
       }
@@ -662,16 +751,26 @@ namespace helfem {
     void Optimizer::densities(const std::vector<helfem::Matrix> &U,
                               const std::vector<double> &q,
                               helfem::Cube &P) const {
-      P.resize(nblock());
-      for (size_t b = 0; b < nblock(); b++)
-        P[b] = helfem::Matrix::Zero(nfem(b), nfem(b));
-      for (size_t b = 0; b < nblock(); b++) {
+      const size_t nb = nblock();
+      P.resize(nb);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+      for (size_t b = 0; b < nb; b++) {
+        if (q[b] <= 0.0 || norb(b) == 0) {
+          P[b] = helfem::Matrix::Zero(nfem(b), nfem(b));
+          continue;
+        }
         helfem::Vector f;
         Eigen::Index k;
         fill_occupations(b, q[b], f, k);
         // Only orbitals up to the fractionally occupied one carry any
         // density, so the density build is O(Nfem^2 * nocc), not O(N^3).
-        const Eigen::Index nocc = k + 1;
+        const Eigen::Index nocc = (f(k) > 0.0) ? (k + 1) : k;
+        if (nocc <= 0) {
+          P[b] = helfem::Matrix::Zero(nfem(b), nfem(b));
+          continue;
+        }
         const helfem::Matrix Cocc = Sinvh_[b] * U[b].leftCols(nocc);
         P[b] = Cocc * f.head(nocc).asDiagonal() * Cocc.transpose();
       }
@@ -706,102 +805,218 @@ namespace helfem {
       }
     }
 
-    helfem::Matrix Optimizer::occupation_hessian() const {
+    helfem::Matrix Optimizer::occupation_hessian(
+        const std::vector<size_t> &blocks) const {
       // The exact second derivative of the energy with respect to the
-      // block fillings. Since the density is linear in the occupations at
-      // fixed orbitals, there is no d^2P/dq^2 term and the whole thing is
-      // the kernel sandwiched between the two active orbital densities:
-      //     H(b,c) = <k_b k_b | W | k_c k_c>,  W = Coulomb + f_xc.
-      // One probe per block gives a whole column, and the probes are
-      // batched so the grid work is done once.
+      // requested block fillings. Since the density is linear in the
+      // occupations at fixed orbitals, there is no d^2P/dq^2 term and the
+      // whole thing is the kernel sandwiched between the active orbital
+      // densities:
+      //     H(i,j) = <k_{b_i} k_{b_i} | W | k_{b_j} k_{b_j}>,  W = J + f_xc.
+      // Only the requested (free) blocks are probed, and non-target slices
+      // are left empty (0x0) to avoid allocating O(nb^2) zero matrices.
       const size_t nb = nblock();
-      helfem::Cube P;
-      densities(U_, q_, P);
+      const size_t nprobe = blocks.size();
+      if (nprobe == 0)
+        return helfem::Matrix(0, 0);
 
-      std::vector<helfem::Cube> probe(nb), resp;
-      for (size_t c = 0; c < nb; c++) {
-        probe[c].resize(nb);
-        for (size_t b = 0; b < nb; b++)
-          probe[c][b] = helfem::Matrix::Zero(nfem(b), nfem(b));
+      helfem::Cube P_tmp;
+      const helfem::Cube &Pref = (P_.size() == nb) ? P_ : (densities(U_, q_, P_tmp), P_tmp);
+
+      std::vector<helfem::Cube> probe(nprobe), resp;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+      for (size_t ic = 0; ic < nprobe; ic++) {
+        const size_t c = blocks[ic];
+        probe[ic].resize(nb);
         const helfem::Vector ck = C_[c].col(active_[c]);
-        probe[c][c] = ck * ck.transpose();
+        probe[ic][c] = ck * ck.transpose();
       }
-      response_(P, probe, resp);
+      response_(Pref, probe, resp);
       stats_.n_response++;
 
-      helfem::Matrix H((Eigen::Index)nb, (Eigen::Index)nb);
-      for (size_t c = 0; c < nb; c++)
-        for (size_t b = 0; b < nb; b++) {
+      helfem::Matrix H((Eigen::Index)nprobe, (Eigen::Index)nprobe);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+      for (size_t ic = 0; ic < nprobe; ic++) {
+        const helfem::Cube &rc = resp[ic];
+        const bool full = (rc.size() == nb);
+        for (size_t ib = 0; ib < nprobe; ib++) {
+          const size_t b = blocks[ib];
+          const helfem::Matrix &dFb = full ? rc[b] : rc[particle_[b]];
           const helfem::Vector cb = C_[b].col(active_[b]);
-          H((Eigen::Index)b, (Eigen::Index)c) = cb.dot(resp[c][b] * cb);
+          H((Eigen::Index)ib, (Eigen::Index)ic) = cb.dot(dFb * cb);
         }
+      }
       return 0.5 * (H + H.transpose());
     }
 
     void Optimizer::hessian(const std::vector<helfem::Vector> &X,
                             std::vector<helfem::Vector> &HX) const {
       const size_t nt = X.size();
+      const size_t nb = nblock();
       HX.assign(nt, helfem::Vector::Zero((Eigen::Index)nparam_));
       if (nt == 0)
         return;
 
-      helfem::Cube P;
-      densities(U_, q_, P);
+      helfem::Cube P_tmp;
+      const helfem::Cube &Pref = (P_.size() == nb) ? P_ : (densities(U_, q_, P_tmp), P_tmp);
 
       // First-order density change of each trial vector,
       //     D = [kappa, diag f] + diag(df),
       // pushed to the FEM basis for the response builder.
-      std::vector<std::vector<helfem::Matrix>> D(nt);
+      // Because kappa and f are supported only on the occupied/active
+      // orbitals 0..m-1, D has rank at most 2m and C * D * C^T costs
+      // O(nfem^2 * m) rather than O(nfem^3).
       std::vector<std::vector<helfem::Matrix>> kap(nt);
       std::vector<std::vector<double>> dq(nt);
       std::vector<helfem::Cube> dP(nt);
       for (size_t t = 0; t < nt; t++) {
         decode(X[t].data(), kap[t], dq[t]);
-        D[t].assign(nblock(), helfem::Matrix());
-        dP[t].assign(nblock(), helfem::Matrix());
-        for (size_t b = 0; b < nblock(); b++) {
-          helfem::Matrix Db = kap[t][b] * f_[b].asDiagonal();
-          Db -= f_[b].asDiagonal() * kap[t][b];
-          Db(active_[b], active_[b]) += dq[t][b];
-          D[t][b] = Db;
-          dP[t][b] = C_[b] * Db * C_[b].transpose();
+        dP[t].resize(nb);
+      }
+
+#ifdef _OPENMP
+#pragma omp parallel for collapse(2) schedule(dynamic)
+#endif
+      for (size_t t = 0; t < nt; t++) {
+        for (size_t b = 0; b < nb; b++) {
+          const Eigen::Index n = norb(b);
+          const Eigen::Index k = active_[b];
+          const bool active_occ =
+              (k < n) && (f_[b](k) > occ_tol || dq[t][b] != 0.0);
+          const Eigen::Index m = std::min(n, active_occ ? (k + 1) : k);
+          if (m == 0) {
+            // Leave empty (0x0); all response builders skip empty slices.
+            continue;
+          }
+          if (2 * m < n) {
+            const Eigen::Index nv = n - m;
+            const auto f_o = f_[b].head(m);
+            const auto K_oo = kap[t][b].topLeftCorner(m, m);
+            const auto K_ov = kap[t][b].topRightCorner(m, nv);
+            helfem::Matrix Db_oo =
+                K_oo * f_o.asDiagonal() - f_o.asDiagonal() * K_oo;
+            if (k < m)
+              Db_oo(k, k) += dq[t][b];
+            const helfem::Matrix Db_ov = -(f_o.asDiagonal() * K_ov);
+            const auto C_o = C_[b].leftCols(m);
+            const auto C_v = C_[b].rightCols(nv);
+            const helfem::Matrix Xm = C_v * Db_ov.transpose(); // nfem x m
+            const helfem::Matrix Ym = C_o * Db_oo;             // nfem x m
+            dP[t][b].noalias() = (Ym + Xm) * C_o.transpose();
+            dP[t][b].noalias() += C_o * Xm.transpose();
+          } else {
+            helfem::Matrix Db = kap[t][b] * f_[b].asDiagonal();
+            Db -= f_[b].asDiagonal() * kap[t][b];
+            if (k < n)
+              Db(k, k) += dq[t][b];
+            dP[t][b] = C_[b] * Db * C_[b].transpose();
+          }
         }
       }
 
       std::vector<helfem::Cube> dF;
-      response_(P, dP, dF);
+      response_(Pref, dP, dF);
       stats_.n_response++;
       stats_.n_hessian += nt;
 
       for (size_t t = 0; t < nt; t++) {
-        std::vector<double> hq(nblock(), 0.0);
-        for (size_t b = 0; b < nblock(); b++) {
+        std::vector<double> hq(nb, 0.0);
+        const bool full_dF = (dF[t].size() == nb);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+        for (size_t b = 0; b < nb; b++) {
+          const Eigen::Index n = norb(b);
+          const Eigen::Index k = active_[b];
+          const bool active_occ =
+              (k < n) && (f_[b](k) > occ_tol || dq[t][b] != 0.0);
+          const Eigen::Index m = std::min(n, active_occ ? (k + 1) : k);
+          if (m == 0)
+            continue;
+
           const helfem::Matrix &F = F_[b];
           const helfem::Vector &f = f_[b];
           const helfem::Matrix &kb = kap[t][b];
-          // Response Fock matrix back in the MO basis
-          const helfem::Matrix dFmo = C_[b].transpose() * dF[t][b] * C_[b];
-
-          // Uncoupled part: the second-order term of exp(kappa) acting on
-          // the reference density, d/dkappa of Tr(F [kappa,[kappa,diag f]])/2.
-          const helfem::Matrix K = kb * f.asDiagonal() - f.asDiagonal() * kb;
-          const helfem::Matrix S = F * kb - kb * F;
-          const helfem::Matrix A =
-              (F * K - K * F) + (S * f.asDiagonal() - f.asDiagonal() * S);
-
+          const helfem::Matrix &dFb =
+              full_dF ? dF[t][b] : dF[t][particle_[b]];
           const double dfk = dq[t][b];
-          const Eigen::Index k = active_[b];
-          for (size_t p = 0; p < pair_i_[b].size(); p++) {
-            const Eigen::Index i = pair_i_[b][p], j = pair_j_[b][p];
-            // df is nonzero only at the active orbital
-            const double ddf = (j == k ? dfk : 0.0) - (i == k ? dfk : 0.0);
-            HX[t][(Eigen::Index)(koff_[b] + p)] =
-                A(i, j) + 2.0 * F(i, j) * ddf +
-                2.0 * dFmo(i, j) * (f(j) - f(i));
+
+          if (2 * m < n) {
+            const Eigen::Index nv = n - m;
+            const auto f_o = f.head(m);
+            const auto C_o = C_[b].leftCols(m);
+            // Response Fock matrix top m rows in the MO basis: C_o^T * dFb * C
+            const helfem::Matrix dF_Co = dFb * C_o; // nfem x m
+            const helfem::Matrix dFmo_top = dF_Co.transpose() * C_[b]; // m x n
+
+            // Uncoupled part: only the top m rows of S and A are needed, and
+            // K_ov_f * F_bot = -diag(f_o) * (K_ov * F_bot), so a single
+            // O(n^2 * m) GEMM serves both S and (K * F).
+            const auto K_oo = kb.topLeftCorner(m, m);
+            const auto K_ov = kb.topRightCorner(m, nv);
+            const helfem::Matrix K_oo_f =
+                K_oo * f_o.asDiagonal() - f_o.asDiagonal() * K_oo;
+            const helfem::Matrix K_ov_f = -(f_o.asDiagonal() * K_ov);
+            const auto F_oo = F.topLeftCorner(m, m);
+            const auto F_ov = F.topRightCorner(m, nv);
+            const auto F_top = F.topRows(m);
+            const auto F_bot = F.bottomRows(nv);
+
+            const helfem::Matrix KovFbot = K_ov * F_bot; // m x n
+
+            helfem::Matrix FK_top(m, n);
+            FK_top.leftCols(m).noalias() = F_oo * K_oo - F_ov * K_ov.transpose();
+            FK_top.rightCols(nv).noalias() = F_oo * K_ov;
+            const helfem::Matrix S_top = FK_top - (K_oo * F_top + KovFbot);
+
+            helfem::Matrix FKK_top(m, n);
+            FKK_top.leftCols(m).noalias() =
+                F_oo * K_oo_f + F_ov * K_ov_f.transpose();
+            FKK_top.rightCols(nv).noalias() = F_oo * K_ov_f;
+            const helfem::Matrix KKF_top =
+                K_oo_f * F_top - (f_o.asDiagonal() * KovFbot);
+
+            helfem::Matrix A_top = FKK_top - KKF_top - (f_o.asDiagonal() * S_top);
+            A_top.leftCols(m) += S_top.leftCols(m) * f_o.asDiagonal();
+
+            for (size_t p = 0; p < pair_i_[b].size(); p++) {
+              const Eigen::Index i = pair_i_[b][p], j = pair_j_[b][p];
+              const double ddf = (j == k ? dfk : 0.0) - (i == k ? dfk : 0.0);
+              HX[t][(Eigen::Index)(koff_[b] + p)] =
+                  A_top(i, j) + 2.0 * F(i, j) * ddf +
+                  2.0 * dFmo_top(i, j) * (f(j) - f(i));
+            }
+            if (k < m)
+              hq[b] = S_top(k, k) + dFmo_top(k, k);
+          } else {
+            // Response Fock matrix back in the MO basis
+            const helfem::Matrix dFmo = C_[b].transpose() * dFb * C_[b];
+
+            // Uncoupled part: the second-order term of exp(kappa) acting on
+            // the reference density, d/dkappa of Tr(F [kappa,[kappa,diag f]])/2.
+            const helfem::Matrix K = kb * f.asDiagonal() - f.asDiagonal() * kb;
+            const helfem::Matrix S = F * kb - kb * F;
+            const helfem::Matrix A =
+                (F * K - K * F) + (S * f.asDiagonal() - f.asDiagonal() * S);
+
+            for (size_t p = 0; p < pair_i_[b].size(); p++) {
+              const Eigen::Index i = pair_i_[b][p], j = pair_j_[b][p];
+              // df is nonzero only at the active orbital
+              const double ddf = (j == k ? dfk : 0.0) - (i == k ? dfk : 0.0);
+              HX[t][(Eigen::Index)(koff_[b] + p)] =
+                  A(i, j) + 2.0 * F(i, j) * ddf +
+                  2.0 * dFmo(i, j) * (f(j) - f(i));
+            }
+            // Occupation direction: the mixed kappa-occupation term plus
+            // the kernel coupling.
+            if (k < n)
+              hq[b] = S(k, k) + dFmo(k, k);
           }
-          // Occupation direction: the mixed kappa-occupation term plus
-          // the kernel coupling.
-          hq[b] = S(k, k) + dFmo(k, k);
         }
 
         size_t off = qoff_;
@@ -820,10 +1035,17 @@ namespace helfem {
       }
     }
 
-    void Optimizer::build_exact_subspace() {
+    void Optimizer::build_exact_subspace(
+        const helfem::Matrix &Hqq_free,
+        const std::vector<size_t> &free_blocks) {
       // Every occupation parameter, and only those. Their uncoupled
       // diagonal is exactly zero, so the diagonal preconditioner has
       // nothing whatever to say about the directions that matter most.
+      // Because the occupation-occupation Hessian is exact and already
+      // built in Hqq_free (including any cross-spin coupling), projecting
+      // Hqq_free onto the sum-zero Helmert basis Z gives the exact
+      // subspace Hessian Hs = Z^T * Hqq_free * Z directly with zero extra
+      // hessian() or response_() calls.
       exact_idx_.clear();
       for (size_t i = qoff_; i < nparam_; i++)
         exact_idx_.push_back(i);
@@ -835,23 +1057,25 @@ namespace helfem {
         return;
       }
 
-      std::vector<helfem::Vector> probes(exact_idx_.size());
-      for (size_t s = 0; s < exact_idx_.size(); s++) {
-        probes[s] = helfem::Vector::Zero((Eigen::Index)nparam_);
-        probes[s]((Eigen::Index)exact_idx_[s]) = 1.0;
+      const Eigen::Index nf = (Eigen::Index)free_blocks.size();
+      helfem::Matrix Z = helfem::Matrix::Zero(nf, ns);
+      Eigen::Index row = 0, col = 0;
+      for (size_t p = 0; p < pblocks_.size(); p++) {
+        const Eigen::Index ny = sumzero_[p].cols();
+        if (ny <= 0)
+          continue;
+        const Eigen::Index np = (Eigen::Index)free_[p].size();
+        Z.block(row, col, np, ny) = sumzero_[p];
+        row += np;
+        col += ny;
       }
-      std::vector<helfem::Vector> HP;
-      hessian(probes, HP);
 
-      helfem::Matrix Hs(ns, ns);
-      for (Eigen::Index c = 0; c < ns; c++)
-        for (Eigen::Index r = 0; r < ns; r++)
-          Hs(r, c) = HP[(size_t)c]((Eigen::Index)exact_idx_[(size_t)r]);
+      helfem::Matrix Hs = Z.transpose() * Hqq_free * Z;
       Hs = 0.5 * (Hs + Hs.transpose());
+      for (Eigen::Index i = 0; i < ns; i++)
+        hdiag_((Eigen::Index)qoff_ + i) = Hs(i, i);
 
-      Eigen::SelfAdjointEigenSolver<helfem::Matrix> es(Hs);
-      exact_val_ = es.eigenvalues();
-      exact_vec_ = es.eigenvectors();
+      sym_eig(Hs, exact_val_, exact_vec_);
     }
 
     void Optimizer::precondition(const double *r, double mu,
@@ -897,16 +1121,23 @@ namespace helfem {
     }
 
     void Optimizer::evaluate_reference() {
-      for (size_t b = 0; b < nblock(); b++) {
+      const size_t nb = nblock();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+      for (size_t b = 0; b < nb; b++) {
         reorthonormalize(U_[b]);
         fill_occupations(b, q_[b], f_[b], active_[b]);
         C_[b] = Sinvh_[b] * U_[b];
       }
-      helfem::Cube P, F;
-      densities(U_, q_, P);
-      energy_ = fock_(P, F);
-      F_.resize(nblock());
-      for (size_t b = 0; b < nblock(); b++)
+      helfem::Cube F;
+      densities(U_, q_, P_);
+      energy_ = fock_(P_, F);
+      F_.resize(nb);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+      for (size_t b = 0; b < nb; b++)
         F_[b] = C_[b].transpose() * F[b] * C_[b];
     }
 
@@ -925,7 +1156,11 @@ namespace helfem {
       // continues into its lowest empty one, and empties from its highest
       // full one. The full orbitals are 0..k-1 and the empty ones follow,
       // so both sets are contiguous and stay in place.
-      for (size_t b = 0; b < nblock(); b++) {
+      const size_t nb = nblock();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+      for (size_t b = 0; b < nb; b++) {
         const Eigen::Index n = norb(b);
         Eigen::Index nfull = 0, first_empty = n;
         while (nfull < n && f_[b](nfull) >= maxocc_[b] - occ_tol)
@@ -941,9 +1176,10 @@ namespace helfem {
           const Eigen::Index m = range.second - range.first;
           if (m < 2)
             continue;
-          Eigen::SelfAdjointEigenSolver<helfem::Matrix> es(
-              F_[b].block(range.first, range.first, m, m));
-          W.block(range.first, range.first, m, m) = es.eigenvectors();
+          helfem::Vector evals;
+          helfem::Matrix evecs;
+          sym_eig(F_[b].block(range.first, range.first, m, m), evals, evecs);
+          W.block(range.first, range.first, m, m) = evecs;
         }
         U_[b] = U_[b] * W;
         C_[b] = Sinvh_[b] * U_[b];
@@ -993,10 +1229,50 @@ namespace helfem {
 
     void Optimizer::adopt(const std::vector<helfem::Matrix> &U,
                           const std::vector<double> &q, double *grad,
-                          double *h_diag) {
+                          double *h_diag,
+                          const helfem::Cube *precomputed_P,
+                          const helfem::Cube *precomputed_F,
+                          double precomputed_energy) {
+      const size_t nb = nblock();
       U_ = U;
       q_ = q;
-      evaluate_reference();
+      cached_obj_valid_ = false;
+
+      if (precomputed_P && precomputed_F) {
+        int any_reorth = 0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(|:any_reorth) schedule(dynamic)
+#endif
+        for (size_t b = 0; b < nb; b++) {
+          if (reorthonormalize(U_[b]))
+            any_reorth = 1;
+          fill_occupations(b, q_[b], f_[b], active_[b]);
+          C_[b] = Sinvh_[b] * U_[b];
+        }
+        if (any_reorth) {
+          // Orbitals shifted during reorthonormalization, so rebuild P and F.
+          helfem::Cube F;
+          densities(U_, q_, P_);
+          energy_ = fock_(P_, F);
+          F_.resize(nb);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+          for (size_t b = 0; b < nb; b++)
+            F_[b] = C_[b].transpose() * F[b] * C_[b];
+        } else {
+          P_ = *precomputed_P;
+          energy_ = precomputed_energy;
+          F_.resize(nb);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+          for (size_t b = 0; b < nb; b++)
+            F_[b] = C_[b].transpose() * (*precomputed_F)[b] * C_[b];
+        }
+      } else {
+        evaluate_reference();
+      }
       stats_.n_update++;
       // A step was accepted, so the runaway counter starts over.
       hess_this_macro_ = 0;
@@ -1010,7 +1286,7 @@ namespace helfem {
       // identically zero, which is exactly why they are handled by the
       // exact block below rather than by this.
       hdiag_ = helfem::Vector::Zero((Eigen::Index)nparam_);
-      for (size_t b = 0; b < nblock(); b++) {
+      for (size_t b = 0; b < nb; b++) {
         const helfem::Matrix &F2 = F_[b];
         const helfem::Vector &f = f_[b];
         for (size_t p = 0; p < pair_i_[b].size(); p++) {
@@ -1021,27 +1297,20 @@ namespace helfem {
       }
 
       if (nparam_ > qoff_) {
-        const helfem::Matrix Hqq = occupation_hessian();
-        size_t off = qoff_;
+        std::vector<size_t> free_blocks;
         for (size_t p = 0; p < pblocks_.size(); p++) {
-          const Eigen::Index ny = sumzero_[p].cols();
-          if (ny <= 0)
+          if (sumzero_[p].cols() <= 0)
             continue;
-          helfem::Matrix sub((Eigen::Index)free_[p].size(),
-                             (Eigen::Index)free_[p].size());
-          for (size_t i = 0; i < free_[p].size(); i++)
-            for (size_t j = 0; j < free_[p].size(); j++)
-              sub((Eigen::Index)i, (Eigen::Index)j) =
-                  Hqq((Eigen::Index)free_[p][i], (Eigen::Index)free_[p][j]);
-          const helfem::Matrix red =
-              sumzero_[p].transpose() * sub * sumzero_[p];
-          for (Eigen::Index i = 0; i < ny; i++)
-            hdiag_((Eigen::Index)(off + (size_t)i)) = red(i, i);
-          off += (size_t)ny;
+          for (size_t b : free_[p])
+            free_blocks.push_back(b);
         }
+        const helfem::Matrix Hqq_free = occupation_hessian(free_blocks);
+        build_exact_subspace(Hqq_free, free_blocks);
+      } else {
+        exact_idx_.clear();
+        exact_vec_ = helfem::Matrix();
+        exact_val_ = helfem::Vector();
       }
-
-      build_exact_subspace();
       if (pattern_stale())
         pattern_changed_ = true;
       if (stats_.n_update == 1)
@@ -1059,10 +1328,26 @@ namespace helfem {
 
       report_verbosity_ = opts.verbosity;
       stats_ = Result();
+      cached_obj_valid_ = false;
 
       otr::Callbacks cb;
       cb.update = [&](const double *x, double &func, double *grad,
                       double *h_diag) {
+        if (cached_obj_valid_ &&
+            (size_t)cached_x_.size() == nparam_ &&
+            std::memcmp(cached_x_.data(), x, nparam_ * sizeof(double)) == 0) {
+          // Reuse the accepted trial step evaluated by cb.objective(x)
+          // without repeating apply_kappa, densities, and fock_.
+          auto U = std::move(cached_U_);
+          auto q = std::move(cached_q_);
+          auto P = std::move(cached_P_);
+          auto F = std::move(cached_F_);
+          const double e = cached_energy_;
+          cached_obj_valid_ = false;
+          adopt(U, q, grad, h_diag, &P, &F, e);
+          func = energy_;
+          return true;
+        }
         std::vector<helfem::Matrix> kappa;
         std::vector<double> dq;
         decode(x, kappa, dq);
@@ -1090,17 +1375,27 @@ namespace helfem {
         // callback is the clean way out of OpenTrustRegion, the same one
         // the Hessian-product ceiling takes; run() treats it as a stop.
         if (kink && func < energy_) {
+          cached_obj_valid_ = false;
           kink_stop_ = true;
           kink_step_ = Eigen::Map<const helfem::Vector>(x, (Eigen::Index)nparam_);
           return false;
         }
+        // Cache this trial evaluation: if OpenTrustRegion accepts it,
+        // cb.update will be called next with the exact same x.
+        cached_x_ = Eigen::Map<const helfem::Vector>(x, (Eigen::Index)nparam_);
+        cached_U_ = std::move(U);
+        cached_q_ = std::move(q);
+        cached_P_ = std::move(P);
+        cached_F_ = std::move(F);
+        cached_energy_ = func;
+        cached_obj_valid_ = true;
         // Remember the best point offered. A stalling solve is not failing
         // to FIND a good step, it is refusing to accept one: the step it
         // discards was measured lowering the energy by 5.3e-4 and landing
         // on the minimum. Keeping it costs one vector.
         if (func < best_energy_) {
           best_energy_ = func;
-          best_step_ = Eigen::Map<const helfem::Vector>(x, (Eigen::Index)nparam_);
+          best_step_ = cached_x_;
         }
         return true;
       };
@@ -1243,13 +1538,14 @@ namespace helfem {
 
         budget_spent_ = false;
         kink_stop_ = false;
+        bool max_macro_hit = false;
         for (int attempt = 0;; attempt++) {
           try {
             const otr::Report rep = otr::solve((int)nparam_, cb, otrset);
             stats_.stability_checked = rep.stability_checked;
             stats_.min_eigval = rep.min_eigval;
             break;
-          } catch (std::exception &e) {
+          } catch (otr::Error &e) {
             // A spent budget or a stop at a kink comes back as a callback
             // failure, which the library turns into an error return. The
             // reference is whatever the last accepted step installed
@@ -1257,6 +1553,14 @@ namespace helfem {
             // real point on the surface -- just not a converged one.
             if (budget_spent_ || kink_stop_)
               break;
+            // Error 102 (error_solver_max_iter) means the macroiteration cap
+            // was reached, NOT a symmetric saddle: stop cleanly and report
+            // the current unconverged reference instead of randomly kicking
+            // the orbitals and retrying.
+            if (e.code() == 102) {
+              max_macro_hit = true;
+              break;
+            }
             // At a saddle that exists by symmetry -- spin-symmetric UHF H2
             // at R=5 -- the gradient is exactly orthogonal to the unstable
             // mode, so the lowest augmented-Hessian eigenvector lies
@@ -1329,7 +1633,7 @@ namespace helfem {
         gradient(gpass.data());
         const double gpass_rms = gpass.norm() / std::sqrt((double)nparam_);
         const bool pass_converged = gpass_rms <= otrset.conv_tol;
-        if (!pass_converged && best_step_.size() &&
+        if (!max_macro_hit && !pass_converged && best_step_.size() &&
             best_energy_ < energy_ - 1e-12 * std::abs(energy_) &&
             pass < opts.max_restarts) {
           std::vector<helfem::Matrix> kappa;
@@ -1360,7 +1664,7 @@ namespace helfem {
         // whatever mixture the optimizer left them. Canonicalizing changes
         // neither the energy nor the RMS gradient, and the next solve
         // starts by adopting the reference afresh.
-        const bool kkt_ready = !pattern_changed_ &&
+        const bool kkt_ready = !max_macro_hit && !pattern_changed_ &&
                                pass < opts.max_restarts &&
                                gpass_rms <= std::max(otrset.conv_tol, kkt_gate);
         if (kkt_ready)
@@ -1379,7 +1683,8 @@ namespace helfem {
           stats_.n_restart++;
           continue;
         }
-        if (budget_spent_ || !pattern_changed_ || pass >= opts.max_restarts)
+        if (budget_spent_ || max_macro_hit || !pattern_changed_ ||
+            pass >= opts.max_restarts)
           break;
         stats_.n_restart++;
         if (opts.verbosity >= 1) {
