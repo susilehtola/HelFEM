@@ -280,6 +280,14 @@ namespace helfem {
       /// of that block's parameters in the flat vector
       std::vector<std::vector<Eigen::Index>> pair_i_, pair_j_;
       std::vector<size_t> koff_;
+      /// Whether block b's active orbital k is included in the current
+      /// parametrization (either in a rotation pair (k, j) or as a free
+      /// fractional block). Set in build_layout() so hessian() never drops
+      /// row k if f_[b](k) drifts near occ_tol within a pass.
+      std::vector<char> active_in_layout_;
+      /// Whether block b is a free (fractional) occupation block in the
+      /// current layout.
+      std::vector<char> is_free_block_;
       /// Offset of the occupation parameters
       size_t qoff_ = 0;
       size_t nparam_ = 0;

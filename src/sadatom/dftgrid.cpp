@@ -1295,121 +1295,155 @@ namespace helfem {
               grid.eval_Fxc_rad(dH0[ip], dHl ? &(*dHl)[ip] : nullptr);
             }
           }
-          return;
-        }
-
-        prime_quadrature_cache(x_func, c_func);
+        } else {
+          prime_quadrature_cache(x_func, c_func);
 #ifdef _OPENMP
-        const size_t nthr = (size_t) std::max(1, omp_get_max_threads());
+          const size_t nthr = (size_t) std::max(1, omp_get_max_threads());
 #else
-        const size_t nthr = 1;
+          const size_t nthr = 1;
 #endif
 
-        if(nt == 1) {
-          std::vector<helfem::Matrix> H_part(nthr, helfem::Matrix::Zero(Nrad, Nrad));
-          std::vector<helfem::Matrix> Hl_part;
-          if(dHl) Hl_part.assign(nthr, helfem::Matrix::Zero(Nrad, Nrad));
+          if(nt == 1) {
+            std::vector<helfem::Matrix> H_part(nthr, helfem::Matrix::Zero(Nrad, Nrad));
+            std::vector<helfem::Matrix> Hl_part;
+            if(dHl) Hl_part.assign(nthr, helfem::Matrix::Zero(Nrad, Nrad));
 
 #ifdef _OPENMP
 #pragma omp parallel num_threads((int)nthr)
 #endif
-          {
+            {
 #ifdef _OPENMP
-            const size_t tid = (size_t) omp_get_thread_num();
+              const size_t tid = (size_t) omp_get_thread_num();
 #else
-            const size_t tid = 0;
+              const size_t tid = 0;
 #endif
-            DFTGridWorker & grid = workers_[tid];
-            grid.check_grad_tau_lapl(x_func, c_func);
+              DFTGridWorker & grid = workers_[tid];
+              grid.check_grad_tau_lapl(x_func, c_func);
 
-            helfem::Matrix & H_loc = H_part[tid];
-            helfem::Matrix * Hl_loc = dHl ? &Hl_part[tid] : nullptr;
+              helfem::Matrix & H_loc = H_part[tid];
+              helfem::Matrix * Hl_loc = dHl ? &Hl_part[tid] : nullptr;
 
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-            for(size_t iel=0; iel<Nel_rad; iel++) {
-              grid.compute_bf(iel);
-              grid.update_density_rad(Prad, Pl);
-              grid.init_xc();
-              if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
-              if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
-              grid.init_fxc();
-              if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
-              if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
-
-              helfem::Matrix drho, dgrho, dtau;
-              grid.eval_response_fields_rad(dPrad[0], dPl ? &(*dPl)[0] : nullptr,
-                                            drho, dgrho, dtau);
-              if(check_dfields) {
-                grid.check_response_fields_rad(Prad, Pl, dPrad[0],
-                                               dPl ? &(*dPl)[0] : nullptr,
-                                               drho, dgrho, dtau);
+              for(size_t iel=0; iel<Nel_rad; iel++) {
+                grid.compute_bf(iel);
                 grid.update_density_rad(Prad, Pl);
-              }
-              grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau);
-              grid.eval_Fxc_rad(H_loc, Hl_loc);
-            }
-          }
-          for(size_t t=0; t<nthr; t++) {
-            dH0[0] += H_part[t];
-            if(dHl) (*dHl)[0] += Hl_part[t];
-          }
-          return;
-        }
+                grid.init_xc();
+                if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
+                if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
+                grid.init_fxc();
+                if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
+                if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
 
-        // Batched nt > 1: Stage 1 precomputes the reference density, vxc and
-        // fxc kernel once per element in parallel; Stage 2 parallelizes
-        // lock-free over the nt independent perturbations (each summing
-        // elements in deterministic ascending order).
-        std::vector<DFTGridWorker> el_state(Nel_rad);
+                helfem::Matrix drho, dgrho, dtau;
+                grid.eval_response_fields_rad(dPrad[0], dPl ? &(*dPl)[0] : nullptr,
+                                              drho, dgrho, dtau);
+                if(check_dfields) {
+                  grid.check_response_fields_rad(Prad, Pl, dPrad[0],
+                                                 dPl ? &(*dPl)[0] : nullptr,
+                                                 drho, dgrho, dtau);
+                  grid.update_density_rad(Prad, Pl);
+                }
+                grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau);
+                grid.eval_Fxc_rad(H_loc, Hl_loc);
+              }
+            }
+            for(size_t t=0; t<nthr; t++) {
+              dH0[0] += H_part[t];
+              if(dHl) (*dHl)[0] += Hl_part[t];
+            }
+          } else {
+            // Batched nt > 1: Stage 1 precomputes the reference density, vxc and
+            // fxc kernel once per element in parallel; Stage 2 parallelizes
+            // lock-free over the nt independent perturbations (each summing
+            // elements in deterministic ascending order).
+            std::vector<DFTGridWorker> el_state(Nel_rad);
 #ifdef _OPENMP
 #pragma omp parallel num_threads((int)nthr)
 #endif
-        {
+            {
 #ifdef _OPENMP
-          const size_t tid = (size_t) omp_get_thread_num();
+              const size_t tid = (size_t) omp_get_thread_num();
 #else
-          const size_t tid = 0;
+              const size_t tid = 0;
 #endif
-          DFTGridWorker & grid = workers_[tid];
-          grid.check_grad_tau_lapl(x_func, c_func);
+              DFTGridWorker & grid = workers_[tid];
+              grid.check_grad_tau_lapl(x_func, c_func);
 
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-          for(size_t iel=0; iel<Nel_rad; iel++) {
-            grid.compute_bf(iel);
-            grid.update_density_rad(Prad, Pl);
-            grid.init_xc();
-            if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
-            if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
-            grid.init_fxc();
-            if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
-            if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
-            el_state[iel] = grid;
-            el_state[iel].clear_functional_cache();
-          }
-        }
+              for(size_t iel=0; iel<Nel_rad; iel++) {
+                grid.compute_bf(iel);
+                grid.update_density_rad(Prad, Pl);
+                grid.init_xc();
+                if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
+                if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
+                grid.init_fxc();
+                if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
+                if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
+                el_state[iel] = grid;
+                el_state[iel].clear_functional_cache();
+              }
+            }
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for(size_t ip=0; ip<nt; ip++) {
-          for(size_t iel=0; iel<Nel_rad; iel++) {
-            DFTGridWorker w = el_state[iel];
-            helfem::Matrix drho, dgrho, dtau;
-            w.eval_response_fields_rad(dPrad[ip], dPl ? &(*dPl)[ip] : nullptr,
-                                       drho, dgrho, dtau);
-            if(check_dfields) {
-              w.check_response_fields_rad(Prad, Pl, dPrad[ip],
-                                          dPl ? &(*dPl)[ip] : nullptr,
-                                          drho, dgrho, dtau);
-              w.update_density_rad(Prad, Pl);
+            for(size_t ip=0; ip<nt; ip++) {
+              for(size_t iel=0; iel<Nel_rad; iel++) {
+                DFTGridWorker w = el_state[iel];
+                helfem::Matrix drho, dgrho, dtau;
+                w.eval_response_fields_rad(dPrad[ip], dPl ? &(*dPl)[ip] : nullptr,
+                                           drho, dgrho, dtau);
+                if(check_dfields) {
+                  w.check_response_fields_rad(Prad, Pl, dPrad[ip],
+                                              dPl ? &(*dPl)[ip] : nullptr,
+                                              drho, dgrho, dtau);
+                  w.update_density_rad(Prad, Pl);
+                }
+                w.set_response_potential(drho, w.get_grho(), dgrho, dtau);
+                w.eval_Fxc_rad(dH0[ip], dHl ? &(*dHl)[ip] : nullptr);
+              }
             }
-            w.set_response_potential(drho, w.get_grho(), dgrho, dtau);
-            w.eval_Fxc_rad(dH0[ip], dHl ? &(*dHl)[ip] : nullptr);
           }
+        }
+
+        if(getenv("HELFEM_CHECK_DFOCK")) {
+          const double h = 1e-5;
+          double worst = 0.0, scale = 0.0;
+          const bool need_l = (dHl != nullptr);
+          const helfem::Matrix Pl_zero = need_l ? helfem::Matrix::Zero(Nrad, Nrad) : helfem::Matrix();
+          for(size_t ip=0; ip<nt; ip++) {
+            const helfem::Matrix Pp = Prad + h*dPrad[ip];
+            const helfem::Matrix Pm = Prad - h*dPrad[ip];
+            helfem::Matrix Plp, Plm;
+            if(need_l) {
+              const helfem::Matrix & Pl0 = Pl ? *Pl : Pl_zero;
+              const helfem::Matrix & dPl0 = dPl ? (*dPl)[ip] : Pl_zero;
+              Plp = Pl0 + h*dPl0;
+              Plm = Pl0 - h*dPl0;
+            }
+            helfem::Matrix Hp0, Hm0, Hpl, Hml;
+            double e = 0.0, n = 0.0;
+            eval_Fxc_rad(x_func, x_pars, c_func, c_pars, Pp,
+                         need_l ? &Plp : nullptr, Hp0,
+                         need_l ? &Hpl : nullptr, e, n, thr);
+            eval_Fxc_rad(x_func, x_pars, c_func, c_pars, Pm,
+                         need_l ? &Plm : nullptr, Hm0,
+                         need_l ? &Hml : nullptr, e, n, thr);
+            const helfem::Matrix fd0 = (Hp0 - Hm0)/(2*h);
+            worst = std::max(worst, (dH0[ip] - fd0).cwiseAbs().maxCoeff());
+            scale = std::max(scale, fd0.cwiseAbs().maxCoeff());
+            if(need_l) {
+              const helfem::Matrix fdl = (Hpl - Hml)/(2*h);
+              worst = std::max(worst, ((*dHl)[ip] - fdl).cwiseAbs().maxCoeff());
+              scale = std::max(scale, fdl.cwiseAbs().maxCoeff());
+            }
+          }
+          fprintf(stderr, "DFOCK worst |analytic-FD| = %.3e  (scale %.3e, "
+                  "rel %.3e)\n", worst, scale, worst/std::max(1e-30, scale));
         }
       }
 
@@ -1478,132 +1512,183 @@ namespace helfem {
                                 dHbl ? &(*dHbl)[ip] : nullptr, true);
             }
           }
-          return;
-        }
-
-        prime_quadrature_cache(x_func, c_func);
+        } else {
+          prime_quadrature_cache(x_func, c_func);
 #ifdef _OPENMP
-        const size_t nthr = (size_t) std::max(1, omp_get_max_threads());
+          const size_t nthr = (size_t) std::max(1, omp_get_max_threads());
 #else
-        const size_t nthr = 1;
+          const size_t nthr = 1;
 #endif
 
-        if(nt == 1) {
-          std::vector<helfem::Matrix> Ha_part(nthr, helfem::Matrix::Zero(Nrad, Nrad));
-          std::vector<helfem::Matrix> Hb_part(nthr, helfem::Matrix::Zero(Nrad, Nrad));
-          std::vector<helfem::Matrix> Hal_part, Hbl_part;
-          if(dHal) Hal_part.assign(nthr, helfem::Matrix::Zero(Nrad, Nrad));
-          if(dHbl) Hbl_part.assign(nthr, helfem::Matrix::Zero(Nrad, Nrad));
+          if(nt == 1) {
+            std::vector<helfem::Matrix> Ha_part(nthr, helfem::Matrix::Zero(Nrad, Nrad));
+            std::vector<helfem::Matrix> Hb_part(nthr, helfem::Matrix::Zero(Nrad, Nrad));
+            std::vector<helfem::Matrix> Hal_part, Hbl_part;
+            if(dHal) Hal_part.assign(nthr, helfem::Matrix::Zero(Nrad, Nrad));
+            if(dHbl) Hbl_part.assign(nthr, helfem::Matrix::Zero(Nrad, Nrad));
 
 #ifdef _OPENMP
 #pragma omp parallel num_threads((int)nthr)
 #endif
-          {
+            {
 #ifdef _OPENMP
-            const size_t tid = (size_t) omp_get_thread_num();
+              const size_t tid = (size_t) omp_get_thread_num();
 #else
-            const size_t tid = 0;
+              const size_t tid = 0;
 #endif
-            DFTGridWorker & grid = workers_[tid];
-            grid.check_grad_tau_lapl(x_func, c_func);
+              DFTGridWorker & grid = workers_[tid];
+              grid.check_grad_tau_lapl(x_func, c_func);
 
-            helfem::Matrix & Ha_loc = Ha_part[tid];
-            helfem::Matrix & Hb_loc = Hb_part[tid];
-            helfem::Matrix * Hal_loc = dHal ? &Hal_part[tid] : nullptr;
-            helfem::Matrix * Hbl_loc = dHbl ? &Hbl_part[tid] : nullptr;
+              helfem::Matrix & Ha_loc = Ha_part[tid];
+              helfem::Matrix & Hb_loc = Hb_part[tid];
+              helfem::Matrix * Hal_loc = dHal ? &Hal_part[tid] : nullptr;
+              helfem::Matrix * Hbl_loc = dHbl ? &Hbl_part[tid] : nullptr;
 
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-            for(size_t iel=0; iel<Nel_rad; iel++) {
-              grid.compute_bf(iel);
-              grid.update_density_rad(Pa, Pb, Pal, Pbl);
-              grid.init_xc();
-              if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
-              if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
-              grid.init_fxc();
-              if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
-              if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
-
-              helfem::Matrix drho, dgrho, dtau;
-              grid.eval_response_fields_rad(dPa[0], dPb[0],
-                                            dPal ? &(*dPal)[0] : nullptr,
-                                            dPbl ? &(*dPbl)[0] : nullptr,
-                                            drho, dgrho, dtau);
-              if(check_dfields) {
-                grid.check_response_fields_spin_rad(Pa, Pb, Pal, Pbl,
-                                                    dPa[0], dPb[0],
-                                                    dPal ? &(*dPal)[0] : nullptr,
-                                                    dPbl ? &(*dPbl)[0] : nullptr,
-                                                    drho, dgrho, dtau);
+              for(size_t iel=0; iel<Nel_rad; iel++) {
+                grid.compute_bf(iel);
                 grid.update_density_rad(Pa, Pb, Pal, Pbl);
-              }
-              grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau);
-              grid.eval_Fxc_rad(Ha_loc, Hb_loc, Hal_loc, Hbl_loc, true);
-            }
-          }
-          for(size_t t=0; t<nthr; t++) {
-            dHa0[0] += Ha_part[t];
-            dHb0[0] += Hb_part[t];
-            if(dHal) (*dHal)[0] += Hal_part[t];
-            if(dHbl) (*dHbl)[0] += Hbl_part[t];
-          }
-          return;
-        }
+                grid.init_xc();
+                if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
+                if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
+                grid.init_fxc();
+                if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
+                if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
 
-        std::vector<DFTGridWorker> el_state(Nel_rad);
+                helfem::Matrix drho, dgrho, dtau;
+                grid.eval_response_fields_rad(dPa[0], dPb[0],
+                                              dPal ? &(*dPal)[0] : nullptr,
+                                              dPbl ? &(*dPbl)[0] : nullptr,
+                                              drho, dgrho, dtau);
+                if(check_dfields) {
+                  grid.check_response_fields_spin_rad(Pa, Pb, Pal, Pbl,
+                                                      dPa[0], dPb[0],
+                                                      dPal ? &(*dPal)[0] : nullptr,
+                                                      dPbl ? &(*dPbl)[0] : nullptr,
+                                                      drho, dgrho, dtau);
+                  grid.update_density_rad(Pa, Pb, Pal, Pbl);
+                }
+                grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau);
+                grid.eval_Fxc_rad(Ha_loc, Hb_loc, Hal_loc, Hbl_loc, true);
+              }
+            }
+            for(size_t t=0; t<nthr; t++) {
+              dHa0[0] += Ha_part[t];
+              dHb0[0] += Hb_part[t];
+              if(dHal) (*dHal)[0] += Hal_part[t];
+              if(dHbl) (*dHbl)[0] += Hbl_part[t];
+            }
+          } else {
+            std::vector<DFTGridWorker> el_state(Nel_rad);
 #ifdef _OPENMP
 #pragma omp parallel num_threads((int)nthr)
 #endif
-        {
+            {
 #ifdef _OPENMP
-          const size_t tid = (size_t) omp_get_thread_num();
+              const size_t tid = (size_t) omp_get_thread_num();
 #else
-          const size_t tid = 0;
+              const size_t tid = 0;
 #endif
-          DFTGridWorker & grid = workers_[tid];
-          grid.check_grad_tau_lapl(x_func, c_func);
+              DFTGridWorker & grid = workers_[tid];
+              grid.check_grad_tau_lapl(x_func, c_func);
 
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-          for(size_t iel=0; iel<Nel_rad; iel++) {
-            grid.compute_bf(iel);
-            grid.update_density_rad(Pa, Pb, Pal, Pbl);
-            grid.init_xc();
-            if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
-            if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
-            grid.init_fxc();
-            if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
-            if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
-            el_state[iel] = grid;
-            el_state[iel].clear_functional_cache();
-          }
-        }
+              for(size_t iel=0; iel<Nel_rad; iel++) {
+                grid.compute_bf(iel);
+                grid.update_density_rad(Pa, Pb, Pal, Pbl);
+                grid.init_xc();
+                if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
+                if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
+                grid.init_fxc();
+                if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
+                if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
+                el_state[iel] = grid;
+                el_state[iel].clear_functional_cache();
+              }
+            }
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for(size_t ip=0; ip<nt; ip++) {
-          for(size_t iel=0; iel<Nel_rad; iel++) {
-            DFTGridWorker w = el_state[iel];
-            helfem::Matrix drho, dgrho, dtau;
-            w.eval_response_fields_rad(dPa[ip], dPb[ip],
-                                       dPal ? &(*dPal)[ip] : nullptr,
-                                       dPbl ? &(*dPbl)[ip] : nullptr,
-                                       drho, dgrho, dtau);
-            if(check_dfields) {
-              w.check_response_fields_spin_rad(Pa, Pb, Pal, Pbl,
-                                               dPa[ip], dPb[ip],
-                                               dPal ? &(*dPal)[ip] : nullptr,
-                                               dPbl ? &(*dPbl)[ip] : nullptr,
-                                               drho, dgrho, dtau);
-              w.update_density_rad(Pa, Pb, Pal, Pbl);
+            for(size_t ip=0; ip<nt; ip++) {
+              for(size_t iel=0; iel<Nel_rad; iel++) {
+                DFTGridWorker w = el_state[iel];
+                helfem::Matrix drho, dgrho, dtau;
+                w.eval_response_fields_rad(dPa[ip], dPb[ip],
+                                           dPal ? &(*dPal)[ip] : nullptr,
+                                           dPbl ? &(*dPbl)[ip] : nullptr,
+                                           drho, dgrho, dtau);
+                if(check_dfields) {
+                  w.check_response_fields_spin_rad(Pa, Pb, Pal, Pbl,
+                                                   dPa[ip], dPb[ip],
+                                                   dPal ? &(*dPal)[ip] : nullptr,
+                                                   dPbl ? &(*dPbl)[ip] : nullptr,
+                                                   drho, dgrho, dtau);
+                  w.update_density_rad(Pa, Pb, Pal, Pbl);
+                }
+                w.set_response_potential(drho, w.get_grho(), dgrho, dtau);
+                w.eval_Fxc_rad(dHa0[ip], dHb0[ip], dHal ? &(*dHal)[ip] : nullptr,
+                               dHbl ? &(*dHbl)[ip] : nullptr, true);
+              }
             }
-            w.set_response_potential(drho, w.get_grho(), dgrho, dtau);
-            w.eval_Fxc_rad(dHa0[ip], dHb0[ip], dHal ? &(*dHal)[ip] : nullptr,
-                           dHbl ? &(*dHbl)[ip] : nullptr, true);
           }
+        }
+
+        if(getenv("HELFEM_CHECK_DFOCK")) {
+          const double h = 1e-5;
+          double worst = 0.0, scale = 0.0;
+          const bool need_al = (dHal != nullptr);
+          const bool need_bl = (dHbl != nullptr);
+          const bool need_l = need_al || need_bl;
+          const helfem::Matrix Pl_zero = need_l ? helfem::Matrix::Zero(Nrad, Nrad) : helfem::Matrix();
+          for(size_t ip=0; ip<nt; ip++) {
+            const helfem::Matrix Pap = Pa + h*dPa[ip], Pam = Pa - h*dPa[ip];
+            const helfem::Matrix Pbp = Pb + h*dPb[ip], Pbm = Pb - h*dPb[ip];
+            helfem::Matrix Palp, Palm, Pblp, Pblm;
+            if(need_l) {
+              const helfem::Matrix & Pal0 = Pal ? *Pal : Pl_zero;
+              const helfem::Matrix & Pbl0 = Pbl ? *Pbl : Pl_zero;
+              const helfem::Matrix & dPal0 = dPal ? (*dPal)[ip] : Pl_zero;
+              const helfem::Matrix & dPbl0 = dPbl ? (*dPbl)[ip] : Pl_zero;
+              Palp = Pal0 + h*dPal0; Palm = Pal0 - h*dPal0;
+              Pblp = Pbl0 + h*dPbl0; Pblm = Pbl0 - h*dPbl0;
+            }
+            helfem::Matrix Hap0, Ham0, Hbp0, Hbm0, Hapl, Haml, Hbpl, Hbml;
+            double e = 0.0, n = 0.0;
+            eval_Fxc_rad(x_func, x_pars, c_func, c_pars, Pap, Pbp,
+                         need_l ? &Palp : nullptr, need_l ? &Pblp : nullptr,
+                         Hap0, Hbp0, need_al ? &Hapl : nullptr,
+                         need_bl ? &Hbpl : nullptr, e, n, true, thr);
+            eval_Fxc_rad(x_func, x_pars, c_func, c_pars, Pam, Pbm,
+                         need_l ? &Palm : nullptr, need_l ? &Pblm : nullptr,
+                         Ham0, Hbm0, need_al ? &Haml : nullptr,
+                         need_bl ? &Hbml : nullptr, e, n, true, thr);
+            const helfem::Matrix fa0 = (Hap0 - Ham0)/(2*h);
+            const helfem::Matrix fb0 = (Hbp0 - Hbm0)/(2*h);
+            worst = std::max(worst,
+                std::max((dHa0[ip] - fa0).cwiseAbs().maxCoeff(),
+                         (dHb0[ip] - fb0).cwiseAbs().maxCoeff()));
+            scale = std::max(scale,
+                std::max(fa0.cwiseAbs().maxCoeff(),
+                         fb0.cwiseAbs().maxCoeff()));
+            if(need_al) {
+              const helfem::Matrix fal = (Hapl - Haml)/(2*h);
+              worst = std::max(worst, ((*dHal)[ip] - fal).cwiseAbs().maxCoeff());
+              scale = std::max(scale, fal.cwiseAbs().maxCoeff());
+            }
+            if(need_bl) {
+              const helfem::Matrix fbl = (Hbpl - Hbml)/(2*h);
+              worst = std::max(worst, ((*dHbl)[ip] - fbl).cwiseAbs().maxCoeff());
+              scale = std::max(scale, fbl.cwiseAbs().maxCoeff());
+            }
+          }
+          fprintf(stderr, "DFOCK-SPIN worst |analytic-FD| = %.3e  (scale "
+                  "%.3e, rel %.3e)\n", worst, scale,
+                  worst/std::max(1e-30, scale));
         }
       }
 
@@ -1643,32 +1728,6 @@ namespace helfem {
             if(need_tau && is > 0)
               dH[ip][is] += ((double)(is*(is+1))) * dHl[ip];
           }
-        }
-
-        if(getenv("HELFEM_CHECK_DFOCK")) {
-          const double h = 1e-5;
-          double worst = 0.0, scale = 0.0;
-          for(size_t ip=0; ip<dP.size(); ip++) {
-            helfem::Cube Pp(P), Pm(P);
-            for(size_t l=0;l<P.size();l++) {
-              if(dP[ip][l].size() == 0) continue;
-              Pp[l] = P[l] + h*dP[ip][l];
-              Pm[l] = P[l] - h*dP[ip][l];
-            }
-            helfem::Cube Hp, Hm;
-            double e, n;
-            eval_Fxc(x_func, x_pars, c_func, c_pars, Pp, Hp, e, n, thr);
-            eval_Fxc(x_func, x_pars, c_func, c_pars, Pm, Hm, e, n, thr);
-            for(size_t l=0;l<dH[ip].size();l++) {
-              const helfem::Matrix fd = (Hp[l]-Hm[l])/(2*h);
-              const double e = (dH[ip][l]-fd).cwiseAbs().maxCoeff();
-              const double sc = fd.cwiseAbs().maxCoeff();
-              worst = std::max(worst, e);
-              scale = std::max(scale, sc);
-            }
-          }
-          fprintf(stderr, "DFOCK worst |analytic-FD| = %.3e  (scale %.3e, "
-                  "rel %.3e)\n", worst, scale, worst/std::max(1e-30, scale));
         }
       }
 
@@ -1717,41 +1776,6 @@ namespace helfem {
             if(need_tau && is > 0)
               dHb[ip][is] += ((double)(is*(is+1))) * dHbl[ip];
           }
-        }
-
-        if(getenv("HELFEM_CHECK_DFOCK")) {
-          const double h = 1e-5;
-          double worst = 0.0, scale = 0.0;
-          for(size_t ip=0; ip<dPa.size(); ip++) {
-            helfem::Cube Pap(Pa), Pam(Pa), Pbp(Pb), Pbm(Pb);
-            for(size_t l=0;l<Pa.size();l++) {
-              if(dPa[ip][l].size() > 0) {
-                Pap[l] = Pa[l] + h*dPa[ip][l]; Pam[l] = Pa[l] - h*dPa[ip][l];
-              }
-              if(dPb[ip][l].size() > 0) {
-                Pbp[l] = Pb[l] + h*dPb[ip][l]; Pbm[l] = Pb[l] - h*dPb[ip][l];
-              }
-            }
-            helfem::Cube Hap, Ham, Hbp, Hbm;
-            double e, n;
-            eval_Fxc(x_func, x_pars, c_func, c_pars, Pap, Pbp, Hap, Hbp,
-                     e, n, true, thr);
-            eval_Fxc(x_func, x_pars, c_func, c_pars, Pam, Pbm, Ham, Hbm,
-                     e, n, true, thr);
-            for(size_t l=0;l<dHa[ip].size();l++) {
-              const helfem::Matrix fa = (Hap[l]-Ham[l])/(2*h);
-              const helfem::Matrix fb = (Hbp[l]-Hbm[l])/(2*h);
-              worst = std::max(worst,
-                  std::max((dHa[ip][l]-fa).cwiseAbs().maxCoeff(),
-                           (dHb[ip][l]-fb).cwiseAbs().maxCoeff()));
-              scale = std::max(scale,
-                  std::max(fa.cwiseAbs().maxCoeff(),
-                           fb.cwiseAbs().maxCoeff()));
-            }
-          }
-          fprintf(stderr, "DFOCK-SPIN worst |analytic-FD| = %.3e  (scale "
-                  "%.3e, rel %.3e)\n", worst, scale,
-                  worst/std::max(1e-30, scale));
         }
       }
 

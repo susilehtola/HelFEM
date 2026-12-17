@@ -17,6 +17,7 @@
 #include <Eigen/Eigenvalues>
 #include <Eigen/QR>
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <complex>
 #include <cstdio>
@@ -312,6 +313,8 @@ namespace helfem {
       pair_i_.assign(nblock(), std::vector<Eigen::Index>());
       pair_j_.assign(nblock(), std::vector<Eigen::Index>());
       koff_.assign(nblock(), 0);
+      active_in_layout_.assign(nblock(), 0);
+      is_free_block_.assign(nblock(), 0);
 
       size_t off = 0;
       for (size_t b = 0; b < nblock(); b++) {
@@ -344,7 +347,11 @@ namespace helfem {
               continue;
             pair_i_[b].push_back(i);
             pair_j_[b].push_back(j);
+            if (i == k)
+              active_in_layout_[b] = 1;
           }
+        if (active_occupied && k < n)
+          active_in_layout_[b] = 1;
         off += pair_i_[b].size();
       }
       qoff_ = off;
@@ -364,8 +371,11 @@ namespace helfem {
           // The active orbital is never full by construction, so a block
           // is free exactly when that orbital carries something -- and
           // fractional occupations were asked for at all.
-          if (fractional_ && f_[b](active_[b]) > occ_tol)
+          if (fractional_ && f_[b](active_[b]) > occ_tol) {
             free_[p].push_back(b);
+            is_free_block_[b] = 1;
+            active_in_layout_[b] = 1;
+          }
         }
         sumzero_[p] = helmert(free_[p].size());
         off += (size_t)sumzero_[p].cols();
@@ -885,9 +895,8 @@ namespace helfem {
         for (size_t b = 0; b < nb; b++) {
           const Eigen::Index n = norb(b);
           const Eigen::Index k = active_[b];
-          const bool active_occ =
-              (k < n) && (f_[b](k) > occ_tol || dq[t][b] != 0.0);
-          const Eigen::Index m = std::min(n, active_occ ? (k + 1) : k);
+          const Eigen::Index m =
+              std::min(n, active_in_layout_[b] ? (k + 1) : k);
           if (m == 0) {
             // Leave empty (0x0); all response builders skip empty slices.
             continue;
@@ -933,9 +942,8 @@ namespace helfem {
         for (size_t b = 0; b < nb; b++) {
           const Eigen::Index n = norb(b);
           const Eigen::Index k = active_[b];
-          const bool active_occ =
-              (k < n) && (f_[b](k) > occ_tol || dq[t][b] != 0.0);
-          const Eigen::Index m = std::min(n, active_occ ? (k + 1) : k);
+          const Eigen::Index m =
+              std::min(n, active_in_layout_[b] ? (k + 1) : k);
           if (m == 0)
             continue;
 
@@ -947,6 +955,9 @@ namespace helfem {
           const double dfk = dq[t][b];
 
           if (2 * m < n) {
+            if (!pair_i_[b].empty() && pair_i_[b].back() >= m)
+              throw std::logic_error(
+                  "Optimizer::hessian: pair row index exceeds active block size");
             const Eigen::Index nv = n - m;
             const auto f_o = f.head(m);
             const auto C_o = C_[b].leftCols(m);
@@ -986,13 +997,16 @@ namespace helfem {
 
             for (size_t p = 0; p < pair_i_[b].size(); p++) {
               const Eigen::Index i = pair_i_[b][p], j = pair_j_[b][p];
+              assert(i < m);
               const double ddf = (j == k ? dfk : 0.0) - (i == k ? dfk : 0.0);
               HX[t][(Eigen::Index)(koff_[b] + p)] =
                   A_top(i, j) + 2.0 * F(i, j) * ddf +
                   2.0 * dFmo_top(i, j) * (f(j) - f(i));
             }
-            if (k < m)
+            if (is_free_block_[b]) {
+              assert(k < m);
               hq[b] = S_top(k, k) + dFmo_top(k, k);
+            }
           } else {
             // Response Fock matrix back in the MO basis
             const helfem::Matrix dFmo = C_[b].transpose() * dFb * C_[b];
