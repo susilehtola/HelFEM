@@ -118,6 +118,14 @@ namespace helfem {
                                    const helfem::Matrix & drho,
                                    const helfem::Matrix & dgrho,
                                    const helfem::Matrix & dtau);
+        /// Debug: radial-matrix overload of check_response_fields.
+        void check_response_fields_rad(const helfem::Matrix & Prad,
+                                       const helfem::Matrix * Pl,
+                                       const helfem::Matrix & dPrad,
+                                       const helfem::Matrix * dPl,
+                                       const helfem::Matrix & drho,
+                                       const helfem::Matrix & dgrho,
+                                       const helfem::Matrix & dtau);
         /// Debug: spin-resolved perturbed fields vs central differences.
         void check_response_fields_spin(const helfem::Cube & Pa,
                                         const helfem::Cube & Pb,
@@ -126,6 +134,18 @@ namespace helfem {
                                         const helfem::Matrix & drho,
                                         const helfem::Matrix & dgrho,
                                         const helfem::Matrix & dtau);
+        /// Debug: radial-matrix overload of check_response_fields_spin.
+        void check_response_fields_spin_rad(const helfem::Matrix & Pa,
+                                            const helfem::Matrix & Pb,
+                                            const helfem::Matrix * Pal,
+                                            const helfem::Matrix * Pbl,
+                                            const helfem::Matrix & dPa,
+                                            const helfem::Matrix & dPb,
+                                            const helfem::Matrix * dPal,
+                                            const helfem::Matrix * dPbl,
+                                            const helfem::Matrix & drho,
+                                            const helfem::Matrix & dgrho,
+                                            const helfem::Matrix & dtau);
         /// Spin-resolved perturbed fields, two rows per quantity.
         void eval_response_fields(const std::vector<helfem::Matrix> & Pa,
                                   const std::vector<helfem::Matrix> & Pb,

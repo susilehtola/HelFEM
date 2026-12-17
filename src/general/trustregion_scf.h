@@ -120,6 +120,13 @@ namespace helfem {
     /// reference density, the libxc kernel -- are shared across the
     /// perturbations, so an exact Hessian in a d-dimensional subspace
     /// costs far less than d separate response builds.
+    ///
+    /// Contract on empty slices: untouched blocks in a perturbation (e.g.,
+    /// blocks with no occupied orbitals in hessian(), or non-target blocks
+    /// in occupation_hessian() probes) may be passed as empty (0x0)
+    /// matrices in dP[t][b]. ResponseBuilder implementations must treat
+    /// empty slices as zero matrices of the block's basis dimension and
+    /// must not infer matrix dimensions from dP alone.
     using ResponseBuilder =
         std::function<void(const helfem::Cube &P,
                            const std::vector<helfem::Cube> &dP,

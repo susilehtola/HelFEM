@@ -802,15 +802,11 @@ int main(int argc, char **argv) {
       std::vector<helfem::scf_driver::FockTimer::Components> comps(n);
       if(have_xc)
         grid.prime_quadrature_cache(x_func, c_func);
-      if(n > 1) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic)
-#endif
-        for(long i = 0; i < (long) n; ++i)
-          out[(size_t)i] = build_orth_fock(dms[(size_t)i], unrestricted, true, &lines[(size_t)i], &comps[(size_t)i]);
-      } else if(n == 1) {
-        out[0] = build_orth_fock(dms[0], unrestricted, true, &lines[0], &comps[0]);
-      }
+      // Run densities serially so OpenMP parallelism stays inside each build
+      // (blocked_density and eval_Fxc_rad) with zero nested-region overhead
+      // and bit-for-bit identical summation order to single-density builds.
+      for(size_t i = 0; i < n; ++i)
+        out[i] = build_orth_fock(dms[i], unrestricted, true, &lines[i], &comps[i]);
       for(const auto & c : comps) ftimer.add_build(c);
       for(const auto & line : lines)
         if(line.size()) fputs(line.c_str(), stdout);
