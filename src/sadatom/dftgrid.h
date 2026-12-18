@@ -242,7 +242,7 @@ namespace helfem {
         /// dH[i] = f_xc . dP[i]. Exact for an LDA; for a GGA or meta-GGA
         /// it is the density-density part of the kernel only, which is
         /// what a model Hessian needs (see
-        /// DFTGridWorkerBase::compute_fxc).
+        /// DFTGridWorkerBase::compute_vxc_fxc).
         ///
         /// The perturbations are passed as a batch because everything
         /// except the last contraction -- the basis values, the reference

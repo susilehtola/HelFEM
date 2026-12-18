@@ -17,7 +17,7 @@
 // potential buffers, the gradient channel and the response bookkeeping.
 // Everything here works on potentials that are ALREADY on the grid, however
 // they got there, so it lives in helfem-fem with the basis machinery.  The
-// half that asks libxc for them -- functional(), compute_xc(), compute_fxc()
+// half that asks libxc for them -- functional(), compute_xc(), compute_vxc_fxc()
 // and check_grad_tau_lapl() -- stays in dftgrid_common.cpp in helfem-common.
 //
 // The split is by translation unit, not by class: the destructor is the only
@@ -101,9 +101,14 @@ namespace helfem {
         v2tau2     = helfem::Matrix::Zero(n2, N);
         if (do_grad) v2sigmatau = helfem::Matrix::Zero(n6, N);
       }
-      // compute_xc has run by now and the response is about to overwrite
-      // vtau; the current channels need the ground-state one.
-      if (needs_current()) vtau0 = vtau;
+      // Zero the ground-state vtau buffer independently of init_xc() call
+      // order; compute_vxc_fxc() accumulates the ground-state vtau into it
+      // so the current channels keep it after set_response_potential()
+      // overwrites vtau.
+      if (needs_current()) {
+        const Eigen::Index nsp = polarized ? 2 : 1;
+        vtau0 = helfem::Matrix::Zero(nsp, N);
+      }
     }
 
     namespace {
