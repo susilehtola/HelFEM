@@ -1275,11 +1275,9 @@ namespace helfem {
             grid.compute_bf(iel);
             grid.update_density_rad(Prad, Pl);
             grid.init_xc();
-            if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
-            if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
             grid.init_fxc();
-            if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
-            if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
+            if(x_func>0) grid.compute_vxc_fxc(x_func, x_pars, thr);
+            if(c_func>0) grid.compute_vxc_fxc(c_func, c_pars, thr);
 
             for(size_t ip=0; ip<nt; ip++) {
               helfem::Matrix drho, dgrho, dtau;
@@ -1330,11 +1328,9 @@ namespace helfem {
                 grid.compute_bf(iel);
                 grid.update_density_rad(Prad, Pl);
                 grid.init_xc();
-                if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
-                if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
                 grid.init_fxc();
-                if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
-                if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
+                if(x_func>0) grid.compute_vxc_fxc(x_func, x_pars, thr);
+                if(c_func>0) grid.compute_vxc_fxc(c_func, c_pars, thr);
 
                 helfem::Matrix drho, dgrho, dtau;
                 grid.eval_response_fields_rad(dPrad[0], dPl ? &(*dPl)[0] : nullptr,
@@ -1378,11 +1374,9 @@ namespace helfem {
                 grid.compute_bf(iel);
                 grid.update_density_rad(Prad, Pl);
                 grid.init_xc();
-                if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
-                if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
                 grid.init_fxc();
-                if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
-                if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
+                if(x_func>0) grid.compute_vxc_fxc(x_func, x_pars, thr);
+                if(c_func>0) grid.compute_vxc_fxc(c_func, c_pars, thr);
                 el_state[iel] = grid;
                 el_state[iel].clear_functional_cache();
               }
@@ -1486,11 +1480,9 @@ namespace helfem {
             grid.compute_bf(iel);
             grid.update_density_rad(Pa, Pb, Pal, Pbl);
             grid.init_xc();
-            if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
-            if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
             grid.init_fxc();
-            if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
-            if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
+            if(x_func>0) grid.compute_vxc_fxc(x_func, x_pars, thr);
+            if(c_func>0) grid.compute_vxc_fxc(c_func, c_pars, thr);
 
             for(size_t ip=0; ip<nt; ip++) {
               helfem::Matrix drho, dgrho, dtau;
@@ -1551,11 +1543,9 @@ namespace helfem {
                 grid.compute_bf(iel);
                 grid.update_density_rad(Pa, Pb, Pal, Pbl);
                 grid.init_xc();
-                if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
-                if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
                 grid.init_fxc();
-                if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
-                if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
+                if(x_func>0) grid.compute_vxc_fxc(x_func, x_pars, thr);
+                if(c_func>0) grid.compute_vxc_fxc(c_func, c_pars, thr);
 
                 helfem::Matrix drho, dgrho, dtau;
                 grid.eval_response_fields_rad(dPa[0], dPb[0],
@@ -1601,11 +1591,9 @@ namespace helfem {
                 grid.compute_bf(iel);
                 grid.update_density_rad(Pa, Pb, Pal, Pbl);
                 grid.init_xc();
-                if(x_func>0) grid.compute_xc(x_func, x_pars, thr);
-                if(c_func>0) grid.compute_xc(c_func, c_pars, thr);
                 grid.init_fxc();
-                if(x_func>0) grid.compute_fxc(x_func, x_pars, thr);
-                if(c_func>0) grid.compute_fxc(c_func, c_pars, thr);
+                if(x_func>0) grid.compute_vxc_fxc(x_func, x_pars, thr);
+                if(c_func>0) grid.compute_vxc_fxc(c_func, c_pars, thr);
                 el_state[iel] = grid;
                 el_state[iel].clear_functional_cache();
               }

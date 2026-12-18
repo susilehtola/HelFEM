@@ -976,22 +976,16 @@ namespace helfem {
           grid.update_density(P);
           // init_xc allocates the potential buffers that
           // set_response_potential writes the response into, and resets
-          // the do_gga / do_mgga flags the assembly reads.
+          // the do_gga / do_mgga flags the assembly reads; compute_vxc_fxc
+          // evaluates both the first derivatives (needed for ground-state
+          // vsigma / vtau0) and the second-derivative kernel in a single
+          // libxc call without computing exc.
           grid.init_xc();
-          // The gradient channel of the response kernel contains the
-          // GROUND-STATE vsigma (the 2 vsigma grad(drho) term), so the
-          // first derivatives have to be evaluated here as well; only
-          // the second ones were needed while the response was
-          // LDA-shaped.
-          if(x_func>0)
-            grid.compute_xc(x_func, x_pars, thr);
-          if(c_func>0)
-            grid.compute_xc(c_func, c_pars, thr);
           grid.init_fxc();
           if(x_func>0)
-            grid.compute_fxc(x_func, x_pars, thr);
+            grid.compute_vxc_fxc(x_func, x_pars, thr);
           if(c_func>0)
-            grid.compute_fxc(c_func, c_pars, thr);
+            grid.compute_vxc_fxc(c_func, c_pars, thr);
           for(size_t ip=0; ip<dP.size(); ip++) {
             helfem::Matrix drho, dgrho, dtau, djp;
             grid.eval_response_fields(dP[ip], drho, dgrho, dtau, djp);
@@ -1070,19 +1064,14 @@ namespace helfem {
           grid.update_density(Pa,Pb);
           // init_xc allocates the potential buffers that
           // set_response_potential writes the response into, and resets
-          // the do_gga / do_mgga flags the assembly reads.
+          // the do_gga / do_mgga flags the assembly reads; compute_vxc_fxc
+          // evaluates both first and second derivatives in one libxc call.
           grid.init_xc();
-          // The response kernel's gradient channel carries the
-          // ground-state vsigma, so the first derivatives are needed too.
-          if(x_func>0)
-            grid.compute_xc(x_func, x_pars, thr);
-          if(c_func>0)
-            grid.compute_xc(c_func, c_pars, thr);
           grid.init_fxc();
           if(x_func>0)
-            grid.compute_fxc(x_func, x_pars, thr);
+            grid.compute_vxc_fxc(x_func, x_pars, thr);
           if(c_func>0)
-            grid.compute_fxc(c_func, c_pars, thr);
+            grid.compute_vxc_fxc(c_func, c_pars, thr);
           for(size_t ip=0; ip<dPa.size(); ip++) {
             helfem::Matrix drho, dgrho, dtau, djp;
             grid.eval_response_fields(dPa[ip], dPb[ip], drho, dgrho, dtau, djp);

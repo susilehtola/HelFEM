@@ -237,6 +237,14 @@ namespace helfem {
       /// libxc has the entry point in every case.
       void compute_fxc(int func_id, const helfem::Vector & params, double thr);
 
+      /// Combined first- and second-derivative evaluation in a single
+      /// libxc call (xc_{lda,gga,mgga}_vxc_fxc), skipping exc. Call after
+      /// init_xc() and init_fxc(); populates both the first-derivative
+      /// buffers (vxc, vsigma, vlapl, vtau, plus vtau0 when needs_current())
+      /// and the second-derivative kernel buffers, and sets the
+      /// do_gga / do_mgga_t / do_mgga_l flags.
+      void compute_vxc_fxc(int func_id, const helfem::Vector & params, double thr);
+
       /// Store the paramagnetic current of the density update_density
       /// just evaluated, and form tau~ from it. Workers call this at the
       /// end of update_density whenever needs_current().

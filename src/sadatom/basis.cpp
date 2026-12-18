@@ -1090,8 +1090,7 @@ namespace helfem {
             throw std::logic_error("Error initializing exchange functional!\n");
           }
           if(gga) {
-            xc_gga_vxc(&func, rhoa.size(), rho_libxc.data(), sigma_libxc.data(), vxc_wrk.data(), vsigma_wrk.data());
-            xc_gga_fxc(&func, rhoa.size(), rho_libxc.data(), sigma_libxc.data(), v2rho2_wrk.data(), v2rhosigma_wrk.data(), v2sigma2_wrk.data());
+            xc_gga_vxc_fxc(&func, rhoa.size(), rho_libxc.data(), sigma_libxc.data(), vxc_wrk.data(), vsigma_wrk.data(), v2rho2_wrk.data(), v2rhosigma_wrk.data(), v2sigma2_wrk.data());
             do_gga=true;
             vsigma+=vsigma_wrk;
             v2rhosigma+=v2rhosigma_wrk;
@@ -1119,8 +1118,7 @@ namespace helfem {
             throw std::logic_error("Error initializing correlation functional!\n");
           }
           if(gga) {
-            xc_gga_vxc(&func, rhoa.size(), rho_libxc.data(), sigma_libxc.data(), vxc_wrk.data(), vsigma_wrk.data());
-            xc_gga_fxc(&func, rhoa.size(), rho_libxc.data(), sigma_libxc.data(), v2rho2_wrk.data(), v2rhosigma_wrk.data(), v2sigma2_wrk.data());
+            xc_gga_vxc_fxc(&func, rhoa.size(), rho_libxc.data(), sigma_libxc.data(), vxc_wrk.data(), vsigma_wrk.data(), v2rho2_wrk.data(), v2rhosigma_wrk.data(), v2sigma2_wrk.data());
             do_gga=true;
             vsigma+=vsigma_wrk;
             v2rhosigma+=v2rhosigma_wrk;
