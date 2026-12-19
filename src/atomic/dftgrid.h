@@ -34,7 +34,20 @@ namespace helfem {
         const helfem::atomic::basis::TwoDBasis *basp;
 
         /// Angular grid
-        helfem::Vector cth, phi, wang;
+        helfem::Vector cth, phi, wang, sth;
+        /// Precomputed conjugated angular factors on the (cth, phi) grid:
+        /// shape (Nang_shells x npts). Built once in the constructor so
+        /// compute_bf never recomputes spherical harmonics.
+        helfem::Matrix sph_re, sph_im;
+        helfem::Matrix dsph_th_re, dsph_th_im;
+        helfem::Matrix dsph_phi_re, dsph_phi_im;
+        Eigen::VectorXi lval_;
+        /// One-element cache of radial FEM functions and derivatives.
+        size_t cached_iel = (size_t) -1;
+        bool cache_valid = false;
+        bool cached_do_grad = false;
+        bool cached_do_lapl = false;
+        helfem::Matrix rad_f, rad_df, rad_lf;
 
         /// Scale factors
         helfem::Vector scale_r, scale_theta, scale_phi;
@@ -45,34 +58,10 @@ namespace helfem {
 
         /// List of basis functions in element
         std::vector<Eigen::Index> bf_ind;
-        /// Values of important functions in grid points, Nbf * Ngrid
-        Eigen::MatrixXcd bf;
-        /// Radial gradient
-        Eigen::MatrixXcd bf_rho;
-        /// Theta gradient
-        Eigen::MatrixXcd bf_theta;
-        /// Phi gradient
-        Eigen::MatrixXcd bf_phi;
-        /// Values of laplacians in grid points, (3*Nbf) * Ngrid
-        Eigen::MatrixXcd bf_lapl;
 
-        /// Real and imaginary parts of the basis values above, split once
-        /// per element in compute_bf.
-        ///
-        /// The density matrix is REAL while the basis is complex, so the
-        /// natural-looking P.cast<complex>() * bf.conjugate() runs a full
-        /// complex GEMM against an operand whose imaginary half is
-        /// identically zero -- four real products where two suffice. It is
-        /// where most of this driver's time goes: 72% of an oxygen run sat
-        /// in zgemm.
-        ///
-        /// Writing bf = a + i b, and noting P is symmetric so
-        /// Pv = P conj(bf) = P a - i P b, every contraction the density and
-        /// its gradients need has the form
-        ///     Re( sum_u Pv(u,ip) Y(u,ip) ) = (P a).Re(Y) + (P b).Im(Y),
-        /// i.e. purely real throughout. Splitting here rather than at the
-        /// point of use matters: extracting .real()/.imag() inside the
-        /// density loop costs about what the halved flops save.
+        /// Real and imaginary parts of the conjugated basis values on the grid,
+        /// built directly in compute_bf from precomputed angular factors and
+        /// cached radial element polynomials.
         helfem::Matrix bf_re, bf_im;
         helfem::Matrix bf_rho_re, bf_rho_im;
         helfem::Matrix bf_theta_re, bf_theta_im;
@@ -108,8 +97,12 @@ namespace helfem {
         // check_grad_tau_lapl / grad_tau_lapl / set_grad_tau_lapl
         // are inherited from DFTGridWorkerBase.
 
-        /// Compute basis functions on grid points
+        /// Compute basis functions on all radial quadrature points of element iel
         void compute_bf(size_t iel);
+        /// Compute basis functions at a single radial quadrature point (iel, irad).
+        /// Keeps working buffers O(nbf * nang) in cache and enables fine-grained
+        /// OpenMP parallelism over all (iel, irad) pairs.
+        void compute_bf(size_t iel, size_t irad);
 
         /// Update values of density, restricted calculation
         void update_density(const helfem::Matrix & P);
@@ -209,6 +202,11 @@ namespace helfem {
         int lang, mang;
         /// Current-corrected tau~ for meta-GGAs?
         bool current = false;
+        /// Persistent per-thread workers (reuses precomputed angular tables,
+        /// radial element cache, scratch buffers and libxc handles across calls).
+        std::vector<DFTGridWorker> workers_;
+        /// Ensure workers_ has at least nthread initialized workers.
+        void ensure_workers(int nthread);
 
       public:
         /// Dummy constructor

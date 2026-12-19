@@ -21,6 +21,7 @@
 #include "dftgrid.h"
 // Angular quadrature
 #include "../general/angular.h"
+#include "../general/spherical_harmonics.h"
 
 // OpenMP parallellization for XC calculations
 #ifdef _OPENMP
@@ -46,6 +47,54 @@ namespace helfem {
 
         // Get angular grid (angular_chebyshev is Eigen-typed).
         helfem::angular::angular_chebyshev(lang,mang,cth,phi,wang);
+
+        const Eigen::Index nang = cth.size();
+        sth.resize(nang);
+        for(Eigen::Index ia=0;ia<nang;ia++)
+          sth(ia)=std::sqrt(std::max((1.0 - cth(ia))*(1.0 + cth(ia)), 0.0));
+
+        // Precompute conjugated spherical harmonics and angular derivatives
+        // once on the (cth, phi) grid so compute_bf only scales by radial rows.
+        const Eigen::VectorXi lv(basp->lval());
+        const Eigen::VectorXi mv(basp->mval());
+        const Eigen::Index nsh = lv.size();
+        sph_re.resize(nsh, nang);
+        sph_im.resize(nsh, nang);
+        dsph_th_re.resize(nsh, nang);
+        dsph_th_im.resize(nsh, nang);
+        dsph_phi_re.resize(nsh, nang);
+        dsph_phi_im.resize(nsh, nang);
+
+        for(Eigen::Index ia=0;ia<nang;ia++) {
+          const double c = cth(ia);
+          const double p = phi(ia);
+          const double s = sth(ia);
+          const double cotth = (s > 0.0) ? c/s : 0.0;
+          const std::complex<double> exp_mip = std::exp(std::complex<double>(0.0, -p));
+          for(Eigen::Index ish=0;ish<nsh;ish++) {
+            const int l = lv(ish);
+            const int m = mv(ish);
+            const std::complex<double> Y = ::spherical_harmonics(l, m, c, p);
+            const std::complex<double> Yc = std::conj(Y);
+            sph_re(ish, ia) = Yc.real();
+            sph_im(ish, ia) = Yc.imag();
+
+            const std::complex<double> dphi_c = std::conj(std::complex<double>(0.0, m) * Y);
+            dsph_phi_re(ish, ia) = dphi_c.real();
+            dsph_phi_im(ish, ia) = dphi_c.imag();
+
+            std::complex<double> dth_ang = double(m) * cotth * Y;
+            if(m < l)
+              dth_ang += std::sqrt(double((l - m)*(l + m + 1))) * exp_mip
+                       * ::spherical_harmonics(l, m + 1, c, p);
+            const std::complex<double> dth_c = std::conj(dth_ang);
+            dsph_th_re(ish, ia) = dth_c.real();
+            dsph_th_im(ish, ia) = dth_c.imag();
+          }
+        }
+        cached_iel = (size_t) -1;
+        cache_valid = false;
+        cached_do_grad = false;
       }
 
       DFTGridWorker::~DFTGridWorker() {
@@ -73,9 +122,6 @@ namespace helfem {
 
         // Calculate density
         rho = helfem::Matrix::Zero(1,wtot.size());
-#ifdef _OPENMP
-#pragma omp parallel for
-#endif
         for(size_t ip=0;ip<(size_t) wtot.size();ip++)
           rho(0,ip)=(PvA.col(ip).dot(bf_re.col(ip))+PvB.col(ip).dot(bf_im.col(ip)));
 
@@ -83,9 +129,6 @@ namespace helfem {
         if(do_grad) {
           grho = helfem::Matrix::Zero(3,wtot.size());
           sigma = helfem::Matrix::Zero(1,wtot.size());
-#ifdef _OPENMP
-#pragma omp parallel for
-#endif
           for(size_t ip=0;ip<(size_t) wtot.size();ip++) {
             // Calculate values
             double g_rad=grho(0,ip)=2.0*(PvA.col(ip).dot(bf_rho_re.col(ip))+PvB.col(ip).dot(bf_rho_im.col(ip)))/scale_r(ip);
@@ -107,9 +150,6 @@ namespace helfem {
           PvA_phi.noalias()=P*bf_phi_re;  PvB_phi.noalias()=P*bf_phi_im;
 
           // Calculate values
-#ifdef _OPENMP
-#pragma omp parallel for
-#endif
           for(size_t ip=0;ip<(size_t) wtot.size();ip++) {
             // Gradient term
             double kinrho((PvA_rho.col(ip).dot(bf_rho_re.col(ip))+PvB_rho.col(ip).dot(bf_rho_im.col(ip)))/std::pow(scale_r(ip),2));
@@ -153,19 +193,9 @@ namespace helfem {
 
         // Calculate density
         rho = helfem::Matrix::Zero(2,wtot.size());
-#ifdef _OPENMP
-#pragma omp parallel for
-#endif
         for(size_t ip=0;ip<(size_t) wtot.size();ip++) {
           rho(0,ip)=(PavA.col(ip).dot(bf_re.col(ip))+PavB.col(ip).dot(bf_im.col(ip)));
           rho(1,ip)=(PbvA.col(ip).dot(bf_re.col(ip))+PbvB.col(ip).dot(bf_im.col(ip)));
-
-          /*
-            double na=compute_density(Pa0,*basp,grid[ip].r);
-            double nb=compute_density(Pb0,*basp,grid[ip].r);
-            if(fabs(da-na)>1e-6 || fabs(db-nb)>1e-6)
-            printf("Density at point % .3f % .3f % .3f: %e vs %e, %e vs %e\n",grid[ip].r.x,grid[ip].r.y,grid[ip].r.z,da,na,db,nb);
-          */
         }
 
         // Calculate gradient
@@ -173,9 +203,6 @@ namespace helfem {
         if(do_grad) {
           grho = helfem::Matrix::Zero(6,wtot.size());
           sigma = helfem::Matrix::Zero(3,wtot.size());
-#ifdef _OPENMP
-#pragma omp parallel for
-#endif
           for(size_t ip=0;ip<(size_t) wtot.size();ip++) {
             double ga_rad=grho(0,ip)=2.0*(PavA.col(ip).dot(bf_rho_re.col(ip))+PavB.col(ip).dot(bf_rho_im.col(ip)))/scale_r(ip);
             double ga_th=grho(1,ip)=2.0*(PavA.col(ip).dot(bf_theta_re.col(ip))+PavB.col(ip).dot(bf_theta_im.col(ip)))/scale_theta(ip);
@@ -207,9 +234,6 @@ namespace helfem {
           PbvA_phi.noalias()=Pb*bf_phi_re;  PbvB_phi.noalias()=Pb*bf_phi_im;
 
           // Calculate values
-#ifdef _OPENMP
-#pragma omp parallel for
-#endif
           for(size_t ip=0;ip<(size_t) wtot.size();ip++) {
             // Gradient term
             double kinar=(PavA_rho.col(ip).dot(bf_rho_re.col(ip))+PavB_rho.col(ip).dot(bf_rho_im.col(ip)))/std::pow(scale_r(ip),2);
@@ -453,105 +477,94 @@ namespace helfem {
         // Update function list
         bf_ind=basp->bf_list_dummy(iel);
 
-        // Get radial weights. Only do one radial quadrature point at a
-        // time, since this is an easy way to save a lot of memory.
-        helfem::Vector wrad(1), r(1);
-        wrad(0)=basp->wrad(iel)(irad);
-        r(0)=basp->r(iel)(irad);
+        const double wrad0 = basp->wrad(iel)(irad);
+        const double r0    = basp->r(iel)(irad);
+        const double Rhalf = basp->Rhalf();
+        const double shmu  = std::sinh(r0);
+        const double shmu2 = shmu * shmu;
+        const double wr_pref = wrad0 * std::pow(Rhalf, 3) * shmu;
+        const Eigen::Index nwang = wang.size();
 
-        double Rhalf(basp->Rhalf());
-
-        // Calculate helpers
-        helfem::Vector shmu = r.array().sinh();
-
-        helfem::Vector sth(cth.size());
-        for(Eigen::Index ia=0;ia<cth.size();ia++)
-          sth(ia)=sqrt(1.0 - cth(ia)*cth(ia));
-
-        const Eigen::Index nwrad=wrad.size();
-        const Eigen::Index nwang=wang.size();
-
-        // Radial is
-        scale_r.resize(nwrad*nwang);
-        for(Eigen::Index ia=0;ia<nwang;ia++)
-          for(Eigen::Index ir=0;ir<nwrad;ir++)
-            // h_mu = R_{h}\sqrt{\sinh^{2}\mu+\sin^{2}\nu}
-            scale_r(ia*nwrad+ir)=Rhalf*sqrt(std::pow(shmu(ir),2) + std::pow(sth(ia),2));
-        // Theta is same as radial
-        scale_theta=scale_r;
-        // phi is simple
-        scale_phi.resize(nwrad*nwang);
-        for(Eigen::Index ia=0;ia<nwang;ia++)
-          for(Eigen::Index ir=0;ir<nwrad;ir++)
-            scale_phi(ia*nwrad+ir)=Rhalf*shmu(ir)*sth(ia);
+        // Scale factors and weights
+        scale_r.resize(nwang);
+        scale_phi.resize(nwang);
+        wtot.resize(nwang);
+        for(Eigen::Index ia=0;ia<nwang;ia++) {
+          const double s2 = sth(ia)*sth(ia);
+          // h_mu = h_nu = R_h sqrt(sinh^2 mu + sin^2 nu)
+          scale_r(ia)   = Rhalf * std::sqrt(shmu2 + s2);
+          scale_phi(ia) = Rhalf * shmu * sth(ia);
+          // sin(th) is already contained within wang.
+          wtot(ia)      = wang(ia) * wr_pref * (shmu2 + s2);
+        }
+        scale_theta = scale_r;
         // Pre-compute 1/scale^2 for the kinetic / mGGA terms.
-        inv_scale_r2 = scale_r.array().square().inverse();
-        inv_scale_theta2 = scale_theta.array().square().inverse();
-        inv_scale_phi2 = scale_phi.array().square().inverse();
-        // Update total weights
-        wtot = helfem::Vector::Zero(nwrad*nwang);
-        for(Eigen::Index ia=0;ia<nwang;ia++)
-          for(Eigen::Index ir=0;ir<nwrad;ir++) {
-            Eigen::Index idx=ia*nwrad+ir;
-            // sin(th) is already contained within wang, but we don't want to divide by it since it may be zero.
-            wtot(idx)=wang(ia)*wrad(ir)*std::pow(Rhalf,3)*shmu(ir)*(std::pow(shmu(ir),2)+std::pow(sth(ia),2));
-          }
+        inv_scale_r2     = scale_r.array().square().inverse();
+        inv_scale_theta2 = inv_scale_r2;
+        inv_scale_phi2   = scale_phi.array().square().inverse();
 
-        // Compute basis function values
-        bf = Eigen::MatrixXcd::Zero(bf_ind.size(),wtot.size());
-        // Loop over angular grid
-#ifdef _OPENMP
-#pragma omp parallel for
-#endif
-        for(Eigen::Index ia=0;ia<cth.size();ia++) {
-          // Evaluate basis functions at angular point (Eigen-native).
-          const Eigen::MatrixXcd abf(basp->eval_bf(iel, irad, cth(ia), phi(ia)));
-          if((size_t) abf.cols() != bf_ind.size()) {
-            std::ostringstream oss;
-            oss << "Mismatch! Have " << bf_ind.size() << " basis function indices but " << abf.cols() << " basis functions!\n";
-            throw std::logic_error(oss.str());
-          }
-          // Store functions (arma::trans was the conjugate transpose -> adjoint).
-          bf.middleCols(ia*nwrad,nwrad)=abf.adjoint();
+        // Cache element-level radial FEM polynomials instead of recomputing
+        // them at every angular point.
+        if(!cache_valid || iel != cached_iel || (do_grad && !cached_do_grad)) {
+          rad_f = basp->rad_bf(iel);
+          cached_do_grad = do_grad;
+          if(do_grad)
+            rad_df = basp->rad_df(iel);
+          cached_iel = iel;
+          cache_valid = true;
         }
 
-        if(do_grad) {
-          bf_rho = Eigen::MatrixXcd::Zero(bf_ind.size(),wtot.size());
-          bf_theta = Eigen::MatrixXcd::Zero(bf_ind.size(),wtot.size());
-          bf_phi = Eigen::MatrixXcd::Zero(bf_ind.size(),wtot.size());
-
-#ifdef _OPENMP
-#pragma omp parallel for
-#endif
-          for(Eigen::Index ia=0;ia<cth.size();ia++) {
-            // Evaluate basis functions at angular point (Eigen-native).
-            Eigen::MatrixXcd dr, dth, dphi;
-            basp->eval_df(iel, irad, cth(ia), phi(ia), dr, dth, dphi);
-            if((size_t) dr.cols() != bf_ind.size()) {
-              std::ostringstream oss;
-              oss << "Mismatch! Have " << bf_ind.size() << " basis function indices but " << dr.cols() << " basis functions!\n";
-              throw std::logic_error(oss.str());
-            }
-            // Store functions (arma::trans was the conjugate transpose -> adjoint).
-            bf_rho.middleCols(ia*nwrad,nwrad)=dr.adjoint();
-            bf_theta.middleCols(ia*nwrad,nwrad)=dth.adjoint();
-            bf_phi.middleCols(ia*nwrad,nwrad)=dphi.adjoint();
-          }
-        }
-
-        if(do_lapl) {
+        if(do_lapl)
           throw std::logic_error("Laplacian not implemented.\n");
+
+        const Eigen::Index nsh = sph_re.rows();
+        const Eigen::Index Nr  = rad_f.cols();
+        const Eigen::Index nbf = (Eigen::Index) bf_ind.size();
+        if(nsh * Nr != nbf) {
+          std::ostringstream oss;
+          oss << "Mismatch! Have " << nbf << " basis function indices but "
+              << (nsh * Nr) << " basis functions!\n";
+          throw std::logic_error(oss.str());
         }
-        // Split once per grid point: the density and Fock contractions
-        // below are real. See the atomic worker for the algebra.
-        bf_re = bf.real();  bf_im = bf.imag();
+
+        bf_re.resize(nbf, nwang);
+        bf_im.resize(nbf, nwang);
         if(do_grad) {
-          bf_rho_re   = bf_rho.real();   bf_rho_im   = bf_rho.imag();
-          bf_theta_re = bf_theta.real(); bf_theta_im = bf_theta.imag();
-          bf_phi_re   = bf_phi.real();   bf_phi_im   = bf_phi.imag();
+          bf_rho_re.resize(nbf, nwang);   bf_rho_im.resize(nbf, nwang);
+          bf_theta_re.resize(nbf, nwang); bf_theta_im.resize(nbf, nwang);
+          bf_phi_re.resize(nbf, nwang);   bf_phi_im.resize(nbf, nwang);
         }
-        if(do_lapl) {
-          bf_lapl_re = bf_lapl.real(); bf_lapl_im = bf_lapl.imag();
+
+        for(Eigen::Index ish=0;ish<nsh;ish++) {
+          const auto sr  = sph_re.row(ish);
+          const auto si  = sph_im.row(ish);
+          for(Eigen::Index j=0;j<Nr;j++) {
+            const Eigen::Index row = ish * Nr + j;
+            const double f = rad_f(irad, j);
+            bf_re.row(row) = f * sr;
+            bf_im.row(row) = f * si;
+          }
+        }
+        if(do_grad) {
+          for(Eigen::Index ish=0;ish<nsh;ish++) {
+            const auto sr   = sph_re.row(ish);
+            const auto si   = sph_im.row(ish);
+            const auto dtr  = dsph_th_re.row(ish);
+            const auto dti  = dsph_th_im.row(ish);
+            const auto dpr  = dsph_phi_re.row(ish);
+            const auto dpi  = dsph_phi_im.row(ish);
+            for(Eigen::Index j=0;j<Nr;j++) {
+              const Eigen::Index row = ish * Nr + j;
+              const double f  = rad_f(irad, j);
+              const double df = rad_df(irad, j);
+              bf_rho_re.row(row)   = df * sr;
+              bf_rho_im.row(row)   = df * si;
+              bf_theta_re.row(row) = f  * dtr;
+              bf_theta_im.row(row) = f  * dti;
+              bf_phi_re.row(row)   = f  * dpr;
+              bf_phi_im.row(row)   = f  * dpi;
+            }
+          }
         }
       }
 

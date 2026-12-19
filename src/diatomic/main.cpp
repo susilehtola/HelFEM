@@ -206,7 +206,7 @@ int main(int argc, char **argv) {
   double kfrac, kshort, omega;
   range_separation(x_func, omega, kfrac, kshort);
   const bool have_exx = (kfrac != 0.0 || kshort != 0.0);
-  const bool have_xc  = (x_func != 0 || c_func != 0);
+  const bool have_xc  = (x_func > 0 || c_func > 0);
   if (have_exx && kshort != 0.0)
     throw std::logic_error("Range-separated hybrids not yet supported in diatomic_ooo (needs omega wiring).\n");
 
@@ -406,14 +406,37 @@ int main(int argc, char **argv) {
   auto blocked_density = [&](const OpenOrbitalOptimizer::DensityMatrix<OOO_Real, OOO_Real> & dm) {
     const auto & orbitals    = dm.first;
     const auto & occupations = dm.second;
-    helfem::Cube P(nsym * nparttype);
-    for (size_t b = 0; b < nsym * nparttype; ++b) {
+    const size_t nblocks = nsym * nparttype;
+    helfem::Cube P(nblocks);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (size_t b = 0; b < nblocks; ++b) {
       const size_t k = b % nsym;
-      const helfem::Matrix C_k = Sinvh[k] * orbitals[b];
+      const Eigen::Index nbf_k = Sinvh[k].rows();
+      const auto & occ = occupations[b];
+      Eigen::Index nocc = 0;
+      for (Eigen::Index i = 0; i < occ.size(); ++i)
+        if (occ(i) != 0.0) ++nocc;
+      if (nocc == 0) {
+        P[b] = helfem::Matrix::Zero(nbf_k, nbf_k);
+        continue;
+      }
+      helfem::Matrix C_occ(orbitals[b].rows(), nocc);
+      helfem::Vector w_occ(nocc);
+      Eigen::Index col = 0;
+      for (Eigen::Index i = 0; i < occ.size(); ++i) {
+        if (occ(i) != 0.0) {
+          C_occ.col(col) = orbitals[b].col(i);
+          w_occ(col) = occ(i);
+          ++col;
+        }
+      }
+      const helfem::Matrix C_k = Sinvh[k] * C_occ;
       // Full occupation here: the halving a mirrored block needs belongs
       // in scatter_block, which is the one point BOTH this path and the
       // trust-region optimizer's own density build go through.
-      P[b] = C_k * occupations[b].asDiagonal() * C_k.transpose();
+      P[b].noalias() = (C_k * w_occ.asDiagonal()) * C_k.transpose();
     }
     return P;
   };
@@ -495,17 +518,17 @@ int main(int argc, char **argv) {
       }
     }
 
-    const double Ekin = (P * T).trace();
-    const double Enuc = (P * Vnuc).trace();
+    const double Ekin = P.cwiseProduct(T.transpose()).sum();
+    const double Enuc = P.cwiseProduct(Vnuc.transpose()).sum();
     // External-field trace contributions. Vel/Vmag are zero when their
     // coupling is off; Enucfield is a scalar independent of the density.
-    const double Eefield = have_efield ? (P * Vel).trace() + Enucfield : 0.0;
+    const double Eefield = have_efield ? P.cwiseProduct(Vel.transpose()).sum() + Enucfield : 0.0;
     const double Emfield = have_bfield
-        ? (P * Vmag).trace() - 0.5 * Bz * (nela - nelb) : 0.0;
+        ? P.cwiseProduct(Vmag.transpose()).sum() - 0.5 * Bz * (nela - nelb) : 0.0;
 
     tcomp.set();
     const helfem::Matrix J = basis.coulomb(P);
-    const double Ecoul = 0.5 * (P * J).trace();
+    const double Ecoul = 0.5 * P.cwiseProduct(J.transpose()).sum();
     tcomps.coulomb += tcomp.get();
 
     helfem::Matrix Ka, Kb;
@@ -522,8 +545,11 @@ int main(int argc, char **argv) {
               Ekin, Enuc, Enucr, Ecoul, Exc, Exx);
       if (have_efield) printf(" Eefield %.10f", Eefield);
       if (have_bfield) printf(" Emfield %.10f", Emfield);
-      printf("  total %.10f  (nel err %.3e)\n",
-              Etot, nelnum - static_cast<double>(Ntot));
+      if (have_xc)
+        printf("  total %.10f  (nel err %.3e)\n",
+                Etot, nelnum - static_cast<double>(Ntot));
+      else
+        printf("  total %.10f\n", Etot);
     }
     tcomps.total = ftimer.build_elapsed();
     ftimer.add_build(tcomps);
@@ -574,6 +600,9 @@ int main(int argc, char **argv) {
     helfem::Cube F_blocks;
     const double Etot = fock_fem(blocked_density(dm), F_blocks, true);
     OpenOrbitalOptimizer::FockMatrix<OOO_Real> fock(nsym * nparttype);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
     for (size_t b = 0; b < nsym * nparttype; ++b) {
       const size_t k = b % nsym;
       fock[b] = F_blocks[b].size()
@@ -647,11 +676,18 @@ int main(int argc, char **argv) {
     }
 
     for (size_t it = 0; it < nt; ++it) {
-      const helfem::Matrix dJ = basis.coulomb(dP[it]);
+      const helfem::Matrix dJ = (dP[it].cwiseAbs().maxCoeff() != 0.0)
+          ? basis.coulomb(dP[it])
+          : helfem::Matrix::Zero(Nbf, Nbf);
       helfem::Matrix dKa, dKb;
       if (have_exx) {
-        dKa = exchange_kernel(dPa[it]);
-        if (!restricted) dKb = exchange_kernel(dPb[it]);
+        dKa = (dPa[it].cwiseAbs().maxCoeff() != 0.0)
+            ? exchange_kernel(dPa[it])
+            : helfem::Matrix::Zero(Nbf, Nbf);
+        if (!restricted)
+          dKb = (dPb[it].cwiseAbs().maxCoeff() != 0.0)
+              ? exchange_kernel(dPb[it])
+              : helfem::Matrix::Zero(Nbf, Nbf);
       }
       helfem::Matrix dFa = dJ, dFb;
       if (have_xc)  dFa += dXCa[it];

@@ -583,11 +583,15 @@ namespace helfem {
         bool restricted, bool have_exx, ExchangeFn exchange_fn) {
       Exx = 0.0;
       if (!have_exx) return;
-      Ka = exchange_fn(Pa);
-      Exx = 0.5 * (Pa * Ka).trace();
+      Ka = (Pa.cwiseAbs().maxCoeff() != 0.0)
+          ? exchange_fn(Pa)
+          : helfem::Matrix::Zero(Pa.rows(), Pa.cols());
+      Exx = 0.5 * Pa.cwiseProduct(Ka.transpose()).sum();
       if (!restricted) {
-        Kb = exchange_fn(Pb);
-        Exx += 0.5 * (Pb * Kb).trace();
+        Kb = (Pb.cwiseAbs().maxCoeff() != 0.0)
+            ? exchange_fn(Pb)
+            : helfem::Matrix::Zero(Pb.rows(), Pb.cols());
+        Exx += 0.5 * Pb.cwiseProduct(Kb.transpose()).sum();
       } else {
         Exx *= 2.0;
       }

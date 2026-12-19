@@ -24,6 +24,7 @@
 #include "../general/dftfuncs.h"
 // Angular quadrature
 #include "../general/angular.h"
+#include "../general/spherical_harmonics.h"
 
 // OpenMP parallellization for XC calculations
 #ifdef _OPENMP
@@ -43,6 +44,55 @@ namespace helfem {
 
         // Get angular grid (angular_chebyshev is Eigen-typed).
         helfem::angular::angular_chebyshev(lang,mang,cth,phi,wang);
+
+        const Eigen::Index nang = cth.size();
+        sth.resize(nang);
+        for(Eigen::Index ia=0;ia<nang;ia++)
+          sth(ia)=std::sqrt(std::max((1.0 - cth(ia))*(1.0 + cth(ia)), 0.0));
+
+        // Precompute conjugated spherical harmonics and angular derivatives
+        // once on the (cth, phi) grid so compute_bf only scales by radial values.
+        lval_ = basp->lval();
+        const Eigen::VectorXi mv(basp->mval());
+        const Eigen::Index nsh = lval_.size();
+        sph_re.resize(nsh, nang);
+        sph_im.resize(nsh, nang);
+        dsph_th_re.resize(nsh, nang);
+        dsph_th_im.resize(nsh, nang);
+        dsph_phi_re.resize(nsh, nang);
+        dsph_phi_im.resize(nsh, nang);
+
+        for(Eigen::Index ia=0;ia<nang;ia++) {
+          const double c = cth(ia);
+          const double p = phi(ia);
+          const double s = sth(ia);
+          const double cotth = (s > 0.0) ? c/s : 0.0;
+          const std::complex<double> exp_mip = std::exp(std::complex<double>(0.0, -p));
+          for(Eigen::Index ish=0;ish<nsh;ish++) {
+            const int l = lval_(ish);
+            const int m = mv(ish);
+            const std::complex<double> Y = ::spherical_harmonics(l, m, c, p);
+            const std::complex<double> Yc = std::conj(Y);
+            sph_re(ish, ia) = Yc.real();
+            sph_im(ish, ia) = Yc.imag();
+
+            const std::complex<double> dphi_c = std::conj(std::complex<double>(0.0, m) * Y);
+            dsph_phi_re(ish, ia) = dphi_c.real();
+            dsph_phi_im(ish, ia) = dphi_c.imag();
+
+            std::complex<double> dth_ang = double(m) * cotth * Y;
+            if(m < l)
+              dth_ang += std::sqrt(double((l - m)*(l + m + 1))) * exp_mip
+                       * ::spherical_harmonics(l, m + 1, c, p);
+            const std::complex<double> dth_c = std::conj(dth_ang);
+            dsph_th_re(ish, ia) = dth_c.real();
+            dsph_th_im(ish, ia) = dth_c.imag();
+          }
+        }
+        cached_iel = (size_t) -1;
+        cache_valid = false;
+        cached_do_grad = false;
+        cached_do_lapl = false;
       }
 
       DFTGridWorker::~DFTGridWorker() {
@@ -445,7 +495,7 @@ namespace helfem {
         }
 
 
-        if(do_mgga_t) {
+        if(do_mgga_t || do_mgga_l) {
           helfem::Vector vtl_a=helfem::Vector::Zero(wtot.size());
           if(do_mgga_t)
             vtl_a += 0.5*vtau.row(0).transpose();
@@ -456,9 +506,9 @@ namespace helfem {
           helfem::Vector vtl_a_r=vtl_a.array()*inv_scale_r2.array();
           helfem::Vector vtl_a_th=vtl_a.array()*inv_scale_theta2.array();
           helfem::Vector vtl_a_phi=vtl_a.array()*inv_scale_phi2.array();
-          increment_lda< std::complex<double> >(Ha,vtl_a_r,bf_rho);
-          increment_lda< std::complex<double> >(Ha,vtl_a_th,bf_theta);
-          increment_lda< std::complex<double> >(Ha,vtl_a_phi,bf_phi);
+          helfem::dftgrid_common::increment_lda_split(Ha,vtl_a_r,bf_rho_re,bf_rho_im);
+          helfem::dftgrid_common::increment_lda_split(Ha,vtl_a_th,bf_theta_re,bf_theta_im);
+          helfem::dftgrid_common::increment_lda_split(Ha,vtl_a_phi,bf_phi_re,bf_phi_im);
           if(beta) {
             helfem::Vector vtl_b=helfem::Vector::Zero(wtot.size());
             if(do_mgga_t)
@@ -470,9 +520,9 @@ namespace helfem {
             helfem::Vector vtl_b_r=vtl_b.array()*inv_scale_r2.array();
             helfem::Vector vtl_b_th=vtl_b.array()*inv_scale_theta2.array();
             helfem::Vector vtl_b_phi=vtl_b.array()*inv_scale_phi2.array();
-            increment_lda< std::complex<double> >(Hb,vtl_b_r,bf_rho);
-            increment_lda< std::complex<double> >(Hb,vtl_b_th,bf_theta);
-            increment_lda< std::complex<double> >(Hb,vtl_b_phi,bf_phi);
+            helfem::dftgrid_common::increment_lda_split(Hb,vtl_b_r,bf_rho_re,bf_rho_im);
+            helfem::dftgrid_common::increment_lda_split(Hb,vtl_b_th,bf_theta_re,bf_theta_im);
+            helfem::dftgrid_common::increment_lda_split(Hb,vtl_b_phi,bf_phi_re,bf_phi_im);
           }
         }
         if(do_mgga_l) {
@@ -504,101 +554,190 @@ namespace helfem {
         helfem::Vector wrad(basp->wrad(iel));
         const Eigen::Index nrad=wrad.size();
         const Eigen::Index nang=wang.size();
+        const Eigen::Index npts=nrad*nang;
 
-        // Calculate scale factors
-        helfem::Vector sth(cth.size());
-        for(Eigen::Index ia=0;ia<cth.size();ia++)
-          sth(ia)=sqrt(1.0 - cth(ia)*cth(ia));
-
-        // Radial is simple
-        scale_r=helfem::Vector::Ones(nrad*nang);
-        // Theta is a bit more complicated
-        scale_theta.resize(nrad*nang);
-        for(Eigen::Index ia=0;ia<nang;ia++)
-          for(Eigen::Index ir=0;ir<nrad;ir++)
-            scale_theta(ia*nrad+ir)=r(ir);
-        // and so is phi
-        scale_phi.resize(nrad*nang);
-        for(Eigen::Index ia=0;ia<nang;ia++)
-          for(Eigen::Index ir=0;ir<nrad;ir++)
-            scale_phi(ia*nrad+ir)=r(ir)*sth(ia);
-
-        // Pre-compute 1/scale^2 once. Scale_r is identically 1 (radial), so
-        // its inverse-square is also a vector of ones.
-        inv_scale_r2 = helfem::Vector::Ones(scale_r.size());
+        scale_r=helfem::Vector::Ones(npts);
+        scale_theta.resize(npts);
+        scale_phi.resize(npts);
+        wtot.resize(npts);
+        for(Eigen::Index ia=0;ia<nang;ia++) {
+          const double s = sth(ia);
+          const double wa = wang(ia);
+          for(Eigen::Index ir=0;ir<nrad;ir++) {
+            const Eigen::Index idx = ia*nrad + ir;
+            const double ri = r(ir);
+            scale_theta(idx) = ri;
+            scale_phi(idx)   = ri * s;
+            wtot(idx)        = wa * wrad(ir) * ri * ri;
+          }
+        }
+        inv_scale_r2 = helfem::Vector::Ones(npts);
         inv_scale_theta2 = scale_theta.array().square().inverse();
         inv_scale_phi2 = scale_phi.array().square().inverse();
 
-        // Update total weights
-        wtot=helfem::Vector::Zero(nrad*nang);
-        for(Eigen::Index ia=0;ia<nang;ia++)
-          for(Eigen::Index ir=0;ir<nrad;ir++) {
-            Eigen::Index idx=ia*nrad+ir;
-            // sin(th) is already contained within wang, but we don't want to divide by it since it may be zero.
-            wtot(idx)=wang(ia)*wrad(ir)*std::pow(r(ir),2);
-          }
-
-        // Compute basis function values
-        bf=Eigen::MatrixXcd::Zero(nbf,wtot.size());
-        // Loop over angular grid
-        for(Eigen::Index ia=0;ia<cth.size();ia++) {
-          // Evaluate basis functions at angular point.
-          Eigen::MatrixXcd abf(basp->eval_bf(iel, cth(ia), phi(ia)));
-          if(abf.cols() != nbf) {
-            std::ostringstream oss;
-            oss << "Mismatch! Have " << nbf << " basis function indices but " << abf.cols() << " basis functions!\n";
-            throw std::logic_error(oss.str());
-          }
-          // Store functions (conjugate transpose on complex -> .adjoint()).
-          bf.block(0,ia*nrad,nbf,nrad)=abf.adjoint();
+        const bool need_df = do_grad || do_lapl;
+        if(!cache_valid || iel != cached_iel ||
+           (need_df && !cached_do_grad) || (do_lapl && !cached_do_lapl)) {
+          rad_f = basp->radial().bf(iel);
+          cached_do_grad = need_df;
+          cached_do_lapl = do_lapl;
+          if(need_df)
+            rad_df = basp->radial().df(iel);
+          if(do_lapl)
+            rad_lf = basp->radial().lf(iel);
+          cached_iel = iel;
+          cache_valid = true;
         }
 
+        const Eigen::Index nsh = sph_re.rows();
+        const Eigen::Index Nr  = rad_f.cols();
+        if(nsh * Nr != nbf) {
+          std::ostringstream oss;
+          oss << "Mismatch! Have " << nbf << " basis function indices but "
+              << (nsh * Nr) << " basis functions!\n";
+          throw std::logic_error(oss.str());
+        }
+
+        bf_re.resize(nbf, npts);
+        bf_im.resize(nbf, npts);
         if(do_grad) {
-          bf_rho=Eigen::MatrixXcd::Zero(nbf,wtot.size());
-          bf_theta=Eigen::MatrixXcd::Zero(nbf,wtot.size());
-          bf_phi=Eigen::MatrixXcd::Zero(nbf,wtot.size());
-          Eigen::MatrixXcd dr, dth, dphi;
-
-          for(Eigen::Index ia=0;ia<cth.size();ia++) {
-            // Evaluate basis functions at angular point
-            basp->eval_df(iel, cth(ia), phi(ia), dr, dth, dphi);
-            if(dr.cols() != nbf) {
-              std::ostringstream oss;
-              oss << "Mismatch! Have " << nbf << " basis function indices but " << dr.cols() << " basis functions!\n";
-              throw std::logic_error(oss.str());
-            }
-            // Store functions (conjugate transpose on complex -> .adjoint()).
-            bf_rho.block(0,ia*nrad,nbf,nrad)=dr.adjoint();
-            bf_theta.block(0,ia*nrad,nbf,nrad)=dth.adjoint();
-            bf_phi.block(0,ia*nrad,nbf,nrad)=dphi.adjoint();
-          }
-        }
-
-        if(do_lapl) {
-          bf_lapl=Eigen::MatrixXcd::Zero(nbf,wtot.size());
-          // Loop over angular grid
-          for(Eigen::Index ia=0;ia<cth.size();ia++) {
-            // Evaluate basis functions at angular point
-            Eigen::MatrixXcd alf(basp->eval_lf(iel, cth(ia), phi(ia)));
-            if(alf.cols() != nbf) {
-              std::ostringstream oss;
-              oss << "Mismatch! Have " << nbf << " basis function indices but " << alf.cols() << " basis functions!\n";
-              throw std::logic_error(oss.str());
-            }
-            // Store functions (conjugate transpose on complex -> .adjoint()).
-            bf_lapl.block(0,ia*nrad,nbf,nrad)=alf.adjoint();
-          }
-        }
-        // Split once per element: the density and Fock contractions below
-        // are real, so they consume these rather than the complex forms.
-        bf_re = bf.real();  bf_im = bf.imag();
-        if(do_grad) {
-          bf_rho_re   = bf_rho.real();   bf_rho_im   = bf_rho.imag();
-          bf_theta_re = bf_theta.real(); bf_theta_im = bf_theta.imag();
-          bf_phi_re   = bf_phi.real();   bf_phi_im   = bf_phi.imag();
+          bf_rho_re.resize(nbf, npts);   bf_rho_im.resize(nbf, npts);
+          bf_theta_re.resize(nbf, npts); bf_theta_im.resize(nbf, npts);
+          bf_phi_re.resize(nbf, npts);   bf_phi_im.resize(nbf, npts);
         }
         if(do_lapl) {
-          bf_lapl_re = bf_lapl.real(); bf_lapl_im = bf_lapl.imag();
+          bf_lapl_re.resize(nbf, npts);  bf_lapl_im.resize(nbf, npts);
+        }
+
+        const helfem::Matrix rad_fT = rad_f.transpose();
+        const helfem::Matrix rad_dfT = do_grad ? helfem::Matrix(rad_df.transpose()) : helfem::Matrix();
+
+        for(Eigen::Index ia=0;ia<nang;ia++) {
+          const Eigen::Index col0 = ia * nrad;
+          for(Eigen::Index ish=0;ish<nsh;ish++) {
+            const Eigen::Index row0 = ish * Nr;
+            const double sr = sph_re(ish, ia);
+            const double si = sph_im(ish, ia);
+            bf_re.block(row0, col0, Nr, nrad).noalias() = sr * rad_fT;
+            bf_im.block(row0, col0, Nr, nrad).noalias() = si * rad_fT;
+            if(do_grad) {
+              bf_rho_re.block(row0, col0, Nr, nrad).noalias()   = sr * rad_dfT;
+              bf_rho_im.block(row0, col0, Nr, nrad).noalias()   = si * rad_dfT;
+              bf_theta_re.block(row0, col0, Nr, nrad).noalias() = dsph_th_re(ish, ia) * rad_fT;
+              bf_theta_im.block(row0, col0, Nr, nrad).noalias() = dsph_th_im(ish, ia) * rad_fT;
+              bf_phi_re.block(row0, col0, Nr, nrad).noalias()   = dsph_phi_re(ish, ia) * rad_fT;
+              bf_phi_im.block(row0, col0, Nr, nrad).noalias()   = dsph_phi_im(ish, ia) * rad_fT;
+            }
+            if(do_lapl) {
+              const double ll1 = double(lval_(ish) * (lval_(ish) + 1));
+              for(Eigen::Index ir=0;ir<nrad;ir++) {
+                const double ri = r(ir);
+                const double inv_r = 1.0 / ri;
+                const double inv_r2 = inv_r * inv_r;
+                for(Eigen::Index j=0;j<Nr;j++) {
+                  const double lrad = rad_lf(ir, j) + 2.0 * rad_df(ir, j) * inv_r - ll1 * rad_f(ir, j) * inv_r2;
+                  bf_lapl_re(row0 + j, col0 + ir) = sr * lrad;
+                  bf_lapl_im(row0 + j, col0 + ir) = si * lrad;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      void DFTGridWorker::compute_bf(size_t iel, size_t irad) {
+        bf_ind=basp->bf_list(iel);
+        const Eigen::Index nbf=(Eigen::Index) bf_ind.size();
+
+        const double r0    = basp->r(iel)(irad);
+        const double wrad0 = basp->wrad(iel)(irad);
+        const Eigen::Index nang = wang.size();
+        const double inv_r0 = 1.0 / r0;
+        const double inv_r02 = inv_r0 * inv_r0;
+        const double wr_r2 = wrad0 * r0 * r0;
+
+        scale_r = helfem::Vector::Ones(nang);
+        scale_theta = helfem::Vector::Constant(nang, r0);
+        scale_phi = r0 * sth;
+        inv_scale_r2 = helfem::Vector::Ones(nang);
+        inv_scale_theta2 = helfem::Vector::Constant(nang, inv_r02);
+        inv_scale_phi2 = scale_phi.array().square().inverse();
+        wtot = wr_r2 * wang;
+
+        const bool need_df = do_grad || do_lapl;
+        if(!cache_valid || iel != cached_iel ||
+           (need_df && !cached_do_grad) || (do_lapl && !cached_do_lapl)) {
+          rad_f = basp->radial().bf(iel);
+          cached_do_grad = need_df;
+          cached_do_lapl = do_lapl;
+          if(need_df)
+            rad_df = basp->radial().df(iel);
+          if(do_lapl)
+            rad_lf = basp->radial().lf(iel);
+          cached_iel = iel;
+          cache_valid = true;
+        }
+
+        const Eigen::Index nsh = sph_re.rows();
+        const Eigen::Index Nr  = rad_f.cols();
+        if(nsh * Nr != nbf) {
+          std::ostringstream oss;
+          oss << "Mismatch! Have " << nbf << " basis function indices but "
+              << (nsh * Nr) << " basis functions!\n";
+          throw std::logic_error(oss.str());
+        }
+
+        bf_re.resize(nbf, nang);
+        bf_im.resize(nbf, nang);
+        for(Eigen::Index ish=0;ish<nsh;ish++) {
+          const auto sr = sph_re.row(ish);
+          const auto si = sph_im.row(ish);
+          for(Eigen::Index j=0;j<Nr;j++) {
+            const Eigen::Index row = ish * Nr + j;
+            const double f = rad_f(irad, j);
+            bf_re.row(row) = f * sr;
+            bf_im.row(row) = f * si;
+          }
+        }
+        if(do_grad) {
+          bf_rho_re.resize(nbf, nang);   bf_rho_im.resize(nbf, nang);
+          bf_theta_re.resize(nbf, nang); bf_theta_im.resize(nbf, nang);
+          bf_phi_re.resize(nbf, nang);   bf_phi_im.resize(nbf, nang);
+          for(Eigen::Index ish=0;ish<nsh;ish++) {
+            const auto sr  = sph_re.row(ish);
+            const auto si  = sph_im.row(ish);
+            const auto dtr = dsph_th_re.row(ish);
+            const auto dti = dsph_th_im.row(ish);
+            const auto dpr = dsph_phi_re.row(ish);
+            const auto dpi = dsph_phi_im.row(ish);
+            for(Eigen::Index j=0;j<Nr;j++) {
+              const Eigen::Index row = ish * Nr + j;
+              const double f  = rad_f(irad, j);
+              const double df = rad_df(irad, j);
+              bf_rho_re.row(row)   = df * sr;
+              bf_rho_im.row(row)   = df * si;
+              bf_theta_re.row(row) = f  * dtr;
+              bf_theta_im.row(row) = f  * dti;
+              bf_phi_re.row(row)   = f  * dpr;
+              bf_phi_im.row(row)   = f  * dpi;
+            }
+          }
+        }
+        if(do_lapl) {
+          bf_lapl_re.resize(nbf, nang);
+          bf_lapl_im.resize(nbf, nang);
+          for(Eigen::Index ish=0;ish<nsh;ish++) {
+            const auto sr = sph_re.row(ish);
+            const auto si = sph_im.row(ish);
+            const double ll1 = double(lval_(ish) * (lval_(ish) + 1));
+            for(Eigen::Index j=0;j<Nr;j++) {
+              const Eigen::Index row = ish * Nr + j;
+              const double lrad = rad_lf(irad, j) + 2.0 * rad_df(irad, j) * inv_r0
+                                - ll1 * rad_f(irad, j) * inv_r02;
+              bf_lapl_re.row(row) = lrad * sr;
+              bf_lapl_im.row(row) = lrad * si;
+            }
+          }
         }
       }
 
@@ -819,31 +958,82 @@ namespace helfem {
           helfem::dftgrid_common::report_dfields("djp", djp, helfem::Matrix((jpp-jpm)/(2*h)));
       }
 
+      static inline int helfem_omp_max_threads() {
+#ifdef _OPENMP
+        return omp_get_max_threads();
+#else
+        return 1;
+#endif
+      }
+      static inline int helfem_omp_thread_num() {
+#ifdef _OPENMP
+        return omp_get_thread_num();
+#else
+        return 0;
+#endif
+      }
+      static inline bool helfem_omp_in_parallel() {
+#ifdef _OPENMP
+        return omp_in_parallel() != 0;
+#else
+        return false;
+#endif
+      }
+
+      void DFTGrid::ensure_workers(int nthread) {
+        if ((int) workers_.size() < nthread) {
+          workers_.reserve((size_t) nthread);
+          while ((int) workers_.size() < nthread)
+            workers_.emplace_back(basp, lang, mang);
+        }
+      }
+
+      static std::vector<std::pair<size_t, size_t>>
+      grid_tasks(const helfem::atomic::basis::TwoDBasis * basp) {
+        std::vector<std::pair<size_t, size_t>> tasks;
+        for (size_t iel = 0; iel < basp->rad_Nel(); iel++)
+          for (size_t irad = 0; irad < (size_t) basp->r(iel).size(); irad++)
+            tasks.push_back({iel, irad});
+        return tasks;
+      }
+
       void DFTGrid::eval_Fxc(int x_func, const helfem::Vector & x_pars, int c_func, const helfem::Vector & c_pars, const helfem::Matrix & P, helfem::Matrix & H, double & Exc, double & Nel, double & Ekin, double thr) {
         // Eigen throughout; the worker now consumes/produces Eigen matrices.
-        H=helfem::Matrix::Zero(P.rows(),P.rows());
+        const Eigen::Index nbf = P.rows();
+        H=helfem::Matrix::Zero(nbf, nbf);
 
-        double exc=0.0;
-        double ekin=0.0;
-        double nel=0.0;
-        double lapl=0;
+        const std::vector<std::pair<size_t, size_t>> tasks = grid_tasks(basp);
+        const bool nested = helfem_omp_in_parallel();
+        const int nthread = nested ? 1 : helfem_omp_max_threads();
+        if (!nested) ensure_workers(nthread);
+        std::vector<helfem::Matrix> Hpart(nthread);
+        std::vector<double> excp(nthread, 0.0), ekinp(nthread, 0.0), nelp(nthread, 0.0), laplp(nthread, 0.0);
+
 #ifdef _OPENMP
-#pragma omp parallel reduction(+:exc,ekin,nel,lapl)
+#pragma omp parallel if(!nested)
 #endif
         {
-          DFTGridWorker grid(basp,lang,mang);
+          DFTGridWorker local_fallback;
+          const int tid = nested ? 0 : helfem_omp_thread_num();
+          if (nested || tid >= (int) workers_.size())
+            local_fallback = DFTGridWorker(basp, lang, mang);
+          DFTGridWorker & grid =
+              (!nested && tid < (int) workers_.size()) ? workers_[tid] : local_fallback;
           grid.check_grad_tau_lapl(x_func,c_func);
           grid.set_current(current);
+          helfem::Matrix & Hloc = Hpart[tid];
+          Hloc = helfem::Matrix::Zero(nbf, nbf);
 
 #ifdef _OPENMP
-#pragma omp for
+#pragma omp for schedule(static)
 #endif
-          for(size_t iel=0;iel<basp->rad_Nel();iel+=2) {
-            grid.compute_bf(iel);
+          for(long it=0;it<(long) tasks.size();it++) {
+            const size_t iel = tasks[it].first, irad = tasks[it].second;
+            grid.compute_bf(iel, irad);
             grid.update_density(P);
-            nel+=grid.compute_Nel();
-            ekin+=grid.compute_Ekin();
-            lapl+=grid.compute_laplsum();
+            nelp[tid]+=grid.compute_Nel();
+            ekinp[tid]+=grid.compute_Ekin();
+            laplp[tid]+=grid.compute_laplsum();
 
             grid.init_xc();
             if(x_func>0)
@@ -855,32 +1045,15 @@ namespace helfem {
             grid.build_vgrad();
             grid.build_vcurrent();
 
-            exc+=grid.eval_Exc();
-            grid.eval_Fxc(H);
+            excp[tid]+=grid.eval_Exc();
+            grid.eval_Fxc(Hloc);
           }
-#ifdef _OPENMP
-#pragma omp for
-#endif
-          for(size_t iel=1;iel<basp->rad_Nel();iel+=2) {
-            grid.compute_bf(iel);
-            grid.update_density(P);
-            nel+=grid.compute_Nel();
-            ekin+=grid.compute_Ekin();
-            lapl+=grid.compute_laplsum();
+        }
 
-            grid.init_xc();
-            if(x_func>0)
-              grid.compute_xc(x_func, x_pars, thr);
-            if(c_func>0)
-              grid.compute_xc(c_func, c_pars, thr);
-
-            // the assembly contracts a general vector field; build it once
-            grid.build_vgrad();
-            grid.build_vcurrent();
-
-            exc+=grid.eval_Exc();
-            grid.eval_Fxc(H);
-          }
+        double exc=0.0, ekin=0.0, nel=0.0, lapl=0.0;
+        for (int t = 0; t < nthread; t++) {
+          exc += excp[t]; ekin += ekinp[t]; nel += nelp[t]; lapl += laplp[t];
+          if (Hpart[t].size()) H += Hpart[t];
         }
 
         // Save outputs
@@ -894,28 +1067,43 @@ namespace helfem {
 
       void DFTGrid::eval_Fxc(int x_func, const helfem::Vector & x_pars, int c_func, const helfem::Vector & c_pars, const helfem::Matrix & Pa, const helfem::Matrix & Pb, helfem::Matrix & Ha, helfem::Matrix & Hb, double & Exc, double & Nel, double & Ekin, bool beta, double thr) {
         // Eigen throughout; the worker now consumes/produces Eigen matrices.
-        Ha=helfem::Matrix::Zero(Pa.rows(),Pa.rows());
-        Hb=helfem::Matrix::Zero(Pb.rows(),Pb.rows());
+        const Eigen::Index nbf = Pa.rows();
+        Ha=helfem::Matrix::Zero(nbf, nbf);
+        Hb=helfem::Matrix::Zero(nbf, nbf);
 
-        double exc=0.0;
-        double nel=0.0;
-        double ekin=0.0;
+        const std::vector<std::pair<size_t, size_t>> tasks = grid_tasks(basp);
+        const bool nested = helfem_omp_in_parallel();
+        const int nthread = nested ? 1 : helfem_omp_max_threads();
+        if (!nested) ensure_workers(nthread);
+        std::vector<helfem::Matrix> Hapart(nthread), Hbpart(nthread);
+        std::vector<double> excp(nthread, 0.0), ekinp(nthread, 0.0), nelp(nthread, 0.0);
+
 #ifdef _OPENMP
-#pragma omp parallel reduction(+:exc,ekin,nel)
+#pragma omp parallel if(!nested)
 #endif
         {
-          DFTGridWorker grid(basp,lang,mang);
+          DFTGridWorker local_fallback;
+          const int tid = nested ? 0 : helfem_omp_thread_num();
+          if (nested || tid >= (int) workers_.size())
+            local_fallback = DFTGridWorker(basp, lang, mang);
+          DFTGridWorker & grid =
+              (!nested && tid < (int) workers_.size()) ? workers_[tid] : local_fallback;
           grid.check_grad_tau_lapl(x_func,c_func);
           grid.set_current(current);
+          helfem::Matrix & Haloc = Hapart[tid];
+          helfem::Matrix & Hbloc = Hbpart[tid];
+          Haloc = helfem::Matrix::Zero(nbf, nbf);
+          Hbloc = helfem::Matrix::Zero(nbf, nbf);
 
 #ifdef _OPENMP
-#pragma omp for
+#pragma omp for schedule(static)
 #endif
-          for(size_t iel=0;iel<basp->rad_Nel();iel+=2) {
-            grid.compute_bf(iel);
+          for(long it=0;it<(long) tasks.size();it++) {
+            const size_t iel = tasks[it].first, irad = tasks[it].second;
+            grid.compute_bf(iel, irad);
             grid.update_density(Pa,Pb);
-            nel+=grid.compute_Nel();
-            ekin+=grid.compute_Ekin();
+            nelp[tid]+=grid.compute_Nel();
+            ekinp[tid]+=grid.compute_Ekin();
 
             grid.init_xc();
             if(x_func>0)
@@ -927,31 +1115,15 @@ namespace helfem {
             grid.build_vgrad();
             grid.build_vcurrent();
 
-            exc+=grid.eval_Exc();
-            grid.eval_Fxc(Ha,Hb,beta);
+            excp[tid]+=grid.eval_Exc();
+            grid.eval_Fxc(Haloc,Hbloc,beta);
           }
-#ifdef _OPENMP
-#pragma omp for
-#endif
-          for(size_t iel=1;iel<basp->rad_Nel();iel+=2) {
-            grid.compute_bf(iel);
-            grid.update_density(Pa,Pb);
-            nel+=grid.compute_Nel();
-            ekin+=grid.compute_Ekin();
+        }
 
-            grid.init_xc();
-            if(x_func>0)
-              grid.compute_xc(x_func, x_pars, thr);
-            if(c_func>0)
-              grid.compute_xc(c_func, c_pars, thr);
-
-            // the assembly contracts a general vector field; build it once
-            grid.build_vgrad();
-            grid.build_vcurrent();
-
-            exc+=grid.eval_Exc();
-            grid.eval_Fxc(Ha,Hb,beta);
-          }
+        double exc=0.0, ekin=0.0, nel=0.0;
+        for (int t = 0; t < nthread; t++) {
+          exc += excp[t]; ekin += ekinp[t]; nel += nelp[t];
+          if (Hapart[t].size()) { Ha += Hapart[t]; Hb += Hbpart[t]; }
         }
 
         // Save outputs
@@ -961,69 +1133,69 @@ namespace helfem {
       }
 
       void DFTGrid::eval_Fxc_response(int x_func, const helfem::Vector & x_pars, int c_func, const helfem::Vector & c_pars, const helfem::Matrix & P, const std::vector<helfem::Matrix> & dP, std::vector<helfem::Matrix> & dH, double thr) {
-        dH.assign(dP.size(), helfem::Matrix::Zero(P.rows(),P.rows()));
+        const Eigen::Index nbf = P.rows();
+        const size_t nt = dP.size();
+        dH.assign(nt, helfem::Matrix::Zero(nbf, nbf));
         if(dP.empty())
           return;
-        for(size_t ip=0;ip<dP.size();ip++)
+        for(size_t ip=0;ip<nt;ip++)
           if(dP[ip].rows()!=P.rows() || dP[ip].cols()!=P.cols())
             throw std::logic_error("Perturbation has a different shape than the reference density.\n");
 
-        // One pass over the elements, exactly as eval_Fxc does, except
-        // that the potential handed to the assembly is the response
-        // potential of each perturbation in turn.
-        auto do_element = [&](DFTGridWorker & grid, size_t iel) {
-          grid.compute_bf(iel);
-          grid.update_density(P);
-          // init_xc allocates the potential buffers that
-          // set_response_potential writes the response into, and resets
-          // the do_gga / do_mgga flags the assembly reads; compute_vxc_fxc
-          // evaluates both the first derivatives (needed for ground-state
-          // vsigma / vtau0) and the second-derivative kernel in a single
-          // libxc call without computing exc.
-          grid.init_xc();
-          grid.init_fxc();
-          if(x_func>0)
-            grid.compute_vxc_fxc(x_func, x_pars, thr);
-          if(c_func>0)
-            grid.compute_vxc_fxc(c_func, c_pars, thr);
-          for(size_t ip=0; ip<dP.size(); ip++) {
-            helfem::Matrix drho, dgrho, dtau, djp;
-            grid.eval_response_fields(dP[ip], drho, dgrho, dtau, djp);
-            if(getenv("HELFEM_CHECK_DFIELDS")) {
-              // The perturbed fields are linear in the perturbation, so
-              // they must equal a central difference of the reference
-              // fields. This isolates eval_response_fields from the
-              // kernel and the assembly.
-              grid.check_response_fields(P, dP[ip], drho, dgrho, dtau, djp);
-              grid.update_density(P);
-            }
-            grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau, djp);
-            grid.eval_Fxc(dH[ip]);
-          }
-        };
+        const std::vector<std::pair<size_t, size_t>> tasks = grid_tasks(basp);
+        const bool check_dfields = (getenv("HELFEM_CHECK_DFIELDS") != nullptr);
+        const bool nested = helfem_omp_in_parallel();
+        const int nthread = nested ? 1 : helfem_omp_max_threads();
+        if (!nested) ensure_workers(nthread);
+        std::vector<std::vector<helfem::Matrix>> dHpart(nthread);
 
 #ifdef _OPENMP
-#pragma omp parallel
+#pragma omp parallel if(!nested)
 #endif
         {
-          DFTGridWorker grid(basp,lang,mang);
+          DFTGridWorker local_fallback;
+          const int tid = nested ? 0 : helfem_omp_thread_num();
+          if (nested || tid >= (int) workers_.size())
+            local_fallback = DFTGridWorker(basp, lang, mang);
+          DFTGridWorker & grid =
+              (!nested && tid < (int) workers_.size()) ? workers_[tid] : local_fallback;
           grid.check_grad_tau_lapl(x_func,c_func);
           grid.set_current(current);
+          dHpart[tid].assign(nt, helfem::Matrix::Zero(nbf, nbf));
 
-          // Same even/odd element split as eval_Fxc: neighbouring
-          // elements share boundary functions, so writing them from two
-          // threads at once would race.
 #ifdef _OPENMP
-#pragma omp for
+#pragma omp for schedule(static)
 #endif
-          for(size_t iel=0;iel<basp->rad_Nel();iel+=2)
-            do_element(grid, iel);
+          for(long it=0;it<(long) tasks.size();it++) {
+            const size_t iel = tasks[it].first, irad = tasks[it].second;
+            grid.compute_bf(iel, irad);
+            grid.update_density(P);
+            grid.init_xc();
+            grid.init_fxc();
+            if(x_func>0)
+              grid.compute_vxc_fxc(x_func, x_pars, thr);
+            if(c_func>0)
+              grid.compute_vxc_fxc(c_func, c_pars, thr);
+            for(size_t ip=0; ip<nt; ip++) {
+              helfem::Matrix drho, dgrho, dtau, djp;
+              grid.eval_response_fields(dP[ip], drho, dgrho, dtau, djp);
+              if(check_dfields) {
 #ifdef _OPENMP
-#pragma omp for
+#pragma omp critical(helfem_dfields_atom)
 #endif
-          for(size_t iel=1;iel<basp->rad_Nel();iel+=2)
-            do_element(grid, iel);
+                grid.check_response_fields(P, dP[ip], drho, dgrho, dtau, djp);
+                grid.update_density(P);
+              }
+              grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau, djp);
+              grid.eval_Fxc(dHpart[tid][ip]);
+            }
+          }
         }
+        for (int t = 0; t < nthread; t++)
+          if (!dHpart[t].empty())
+            for (size_t ip = 0; ip < nt; ip++)
+              dH[ip] += dHpart[t][ip];
+
         if(getenv("HELFEM_CHECK_DFOCK")) {
           // The response Fock matrix must equal a central difference of
           // the ground-state one: dF = [F(P + h dP) - F(P - h dP)]/2h.
@@ -1052,58 +1224,72 @@ namespace helfem {
       }
 
       void DFTGrid::eval_Fxc_response(int x_func, const helfem::Vector & x_pars, int c_func, const helfem::Vector & c_pars, const helfem::Matrix & Pa, const helfem::Matrix & Pb, const std::vector<helfem::Matrix> & dPa, const std::vector<helfem::Matrix> & dPb, std::vector<helfem::Matrix> & dHa, std::vector<helfem::Matrix> & dHb, double thr) {
-        dHa.assign(dPa.size(), helfem::Matrix::Zero(Pa.rows(),Pa.rows()));
-        dHb.assign(dPa.size(), helfem::Matrix::Zero(Pa.rows(),Pa.rows()));
+        const Eigen::Index nbf = Pa.rows();
+        const size_t nt = dPa.size();
+        dHa.assign(nt, helfem::Matrix::Zero(nbf, nbf));
+        dHb.assign(nt, helfem::Matrix::Zero(nbf, nbf));
         if(dPa.empty())
           return;
         if(dPb.size()!=dPa.size())
           throw std::logic_error("Got a different number of alpha and beta perturbations.\n");
 
-        auto do_element = [&](DFTGridWorker & grid, size_t iel) {
-          grid.compute_bf(iel);
-          grid.update_density(Pa,Pb);
-          // init_xc allocates the potential buffers that
-          // set_response_potential writes the response into, and resets
-          // the do_gga / do_mgga flags the assembly reads; compute_vxc_fxc
-          // evaluates both first and second derivatives in one libxc call.
-          grid.init_xc();
-          grid.init_fxc();
-          if(x_func>0)
-            grid.compute_vxc_fxc(x_func, x_pars, thr);
-          if(c_func>0)
-            grid.compute_vxc_fxc(c_func, c_pars, thr);
-          for(size_t ip=0; ip<dPa.size(); ip++) {
-            helfem::Matrix drho, dgrho, dtau, djp;
-            grid.eval_response_fields(dPa[ip], dPb[ip], drho, dgrho, dtau, djp);
-            if(getenv("HELFEM_CHECK_DFIELDS")) {
-              grid.check_response_fields(Pa, Pb, dPa[ip], dPb[ip],
-                                          drho, dgrho, dtau, djp);
-              grid.update_density(Pa,Pb);
-            }
-            grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau, djp);
-            grid.eval_Fxc(dHa[ip],dHb[ip],true);
-          }
-        };
+        const std::vector<std::pair<size_t, size_t>> tasks = grid_tasks(basp);
+        const bool check_dfields = (getenv("HELFEM_CHECK_DFIELDS") != nullptr);
+        const bool nested = helfem_omp_in_parallel();
+        const int nthread = nested ? 1 : helfem_omp_max_threads();
+        if (!nested) ensure_workers(nthread);
+        std::vector<std::vector<helfem::Matrix>> dHapart(nthread), dHbpart(nthread);
 
 #ifdef _OPENMP
-#pragma omp parallel
+#pragma omp parallel if(!nested)
 #endif
         {
-          DFTGridWorker grid(basp,lang,mang);
+          DFTGridWorker local_fallback;
+          const int tid = nested ? 0 : helfem_omp_thread_num();
+          if (nested || tid >= (int) workers_.size())
+            local_fallback = DFTGridWorker(basp, lang, mang);
+          DFTGridWorker & grid =
+              (!nested && tid < (int) workers_.size()) ? workers_[tid] : local_fallback;
           grid.check_grad_tau_lapl(x_func,c_func);
           grid.set_current(current);
+          dHapart[tid].assign(nt, helfem::Matrix::Zero(nbf, nbf));
+          dHbpart[tid].assign(nt, helfem::Matrix::Zero(nbf, nbf));
 
 #ifdef _OPENMP
-#pragma omp for
+#pragma omp for schedule(static)
 #endif
-          for(size_t iel=0;iel<basp->rad_Nel();iel+=2)
-            do_element(grid, iel);
+          for(long it=0;it<(long) tasks.size();it++) {
+            const size_t iel = tasks[it].first, irad = tasks[it].second;
+            grid.compute_bf(iel, irad);
+            grid.update_density(Pa,Pb);
+            grid.init_xc();
+            grid.init_fxc();
+            if(x_func>0)
+              grid.compute_vxc_fxc(x_func, x_pars, thr);
+            if(c_func>0)
+              grid.compute_vxc_fxc(c_func, c_pars, thr);
+            for(size_t ip=0; ip<nt; ip++) {
+              helfem::Matrix drho, dgrho, dtau, djp;
+              grid.eval_response_fields(dPa[ip], dPb[ip], drho, dgrho, dtau, djp);
+              if(check_dfields) {
 #ifdef _OPENMP
-#pragma omp for
+#pragma omp critical(helfem_dfields_atom)
 #endif
-          for(size_t iel=1;iel<basp->rad_Nel();iel+=2)
-            do_element(grid, iel);
+                grid.check_response_fields(Pa, Pb, dPa[ip], dPb[ip],
+                                            drho, dgrho, dtau, djp);
+                grid.update_density(Pa,Pb);
+              }
+              grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau, djp);
+              grid.eval_Fxc(dHapart[tid][ip],dHbpart[tid][ip],true);
+            }
+          }
         }
+        for (int t = 0; t < nthread; t++)
+          if (!dHapart[t].empty())
+            for (size_t ip = 0; ip < nt; ip++) {
+              dHa[ip] += dHapart[t][ip];
+              dHb[ip] += dHbpart[t][ip];
+            }
         if(getenv("HELFEM_CHECK_DFOCK")) {
           double worst = 0.0, scale = 0.0;
           for(size_t ip=0; ip<dPa.size(); ip++) {

@@ -60,6 +60,21 @@ namespace helfem {
         return 0;
 #endif
       }
+      static inline bool helfem_omp_in_parallel() {
+#ifdef _OPENMP
+        return omp_in_parallel() != 0;
+#else
+        return false;
+#endif
+      }
+
+      void DFTGrid::ensure_workers(int nthread) {
+        if ((int) workers_.size() < nthread) {
+          workers_.reserve((size_t) nthread);
+          while ((int) workers_.size() < nthread)
+            workers_.emplace_back(basp, lang, mang);
+        }
+      }
 
       /// The (element, radial point) pairs the grid loops over, flattened.
       /// A molecule has only a handful of radial elements, so parallelising
@@ -75,6 +90,8 @@ namespace helfem {
       }
 
       void DFTGrid::eval_Fxc(int x_func, const helfem::Vector & x_pars, int c_func, const helfem::Vector & c_pars, const helfem::Matrix & P_e, helfem::Matrix & H_e, double & Exc, double & Nel, double & Ekin, double thr) {
+        if ((x_func > 0 && ::laplacian_needed(x_func)) || (c_func > 0 && ::laplacian_needed(c_func)))
+          throw std::logic_error("Laplacian not implemented.\n");
         // Eigen flows straight through the worker and remove_boundaries.
         helfem::Matrix H = helfem::Matrix::Zero(basp->Ndummy(),basp->Ndummy());
 
@@ -85,32 +102,28 @@ namespace helfem {
           // Loop-invariant: expand once, not once per grid point.
           const helfem::Matrix P_exp(basp->expand_boundaries(P_e));
           const std::vector<std::pair<size_t, size_t>> tasks = grid_tasks(basp);
-          // Each thread accumulates its own Fock matrix and its own energy
-          // sums; the partials are summed afterwards in thread order. The
-          // scatter writes basis
-          // functions that neighbouring radial points share, so no partition
-          // of the tasks makes the writes disjoint -- and summing under a
-          // critical section would make the result depend on which thread
-          // arrived first, since floating-point addition is not associative.
-          // The schedule is left static for the same reason: a dynamic one
-          // hands a different set of points to each thread on every run,
-          // which perturbs the partial sums even at a fixed thread count.
-          const int nthread = helfem_omp_max_threads();
+          const bool nested = helfem_omp_in_parallel();
+          const int nthread = nested ? 1 : helfem_omp_max_threads();
+          if (!nested) ensure_workers(nthread);
           std::vector<helfem::Matrix> Hpart(nthread);
           std::vector<double> excp(nthread, 0.0), ekinp(nthread, 0.0), nelp(nthread, 0.0);
 #ifdef _OPENMP
-#pragma omp parallel
+#pragma omp parallel if(!nested)
 #endif
           {
-            DFTGridWorker grid(basp,lang,mang);
+            DFTGridWorker local_fallback;
+            const int tid = nested ? 0 : helfem_omp_thread_num();
+            if (nested || tid >= (int) workers_.size())
+              local_fallback = DFTGridWorker(basp, lang, mang);
+            DFTGridWorker & grid =
+                (!nested && tid < (int) workers_.size()) ? workers_[tid] : local_fallback;
             grid.check_grad_tau_lapl(x_func,c_func);
             grid.set_current(current);
-            const int tid = helfem_omp_thread_num();
             helfem::Matrix & Hloc = Hpart[tid];
             Hloc = helfem::Matrix::Zero(basp->Ndummy(), basp->Ndummy());
 
 #ifdef _OPENMP
-#pragma omp for
+#pragma omp for schedule(static)
 #endif
             for (long it = 0; it < (long) tasks.size(); it++) {
               const size_t iel = tasks[it].first, irad = tasks[it].second;
@@ -151,6 +164,8 @@ namespace helfem {
       }
 
       void DFTGrid::eval_Fxc(int x_func, const helfem::Vector & x_pars, int c_func, const helfem::Vector & c_pars, const helfem::Matrix & Pa_e, const helfem::Matrix & Pb_e, helfem::Matrix & Ha_e, helfem::Matrix & Hb_e, double & Exc, double & Nel, double & Ekin, bool beta, double thr) {
+        if ((x_func > 0 && ::laplacian_needed(x_func)) || (c_func > 0 && ::laplacian_needed(c_func)))
+          throw std::logic_error("Laplacian not implemented.\n");
         // Eigen flows straight through the worker and remove_boundaries.
         helfem::Matrix Ha = helfem::Matrix::Zero(basp->Ndummy(),basp->Ndummy());
         helfem::Matrix Hb = helfem::Matrix::Zero(basp->Ndummy(),basp->Ndummy());
@@ -164,27 +179,30 @@ namespace helfem {
           const helfem::Matrix Pb_exp(basp->expand_boundaries(Pb_e));
 
           const std::vector<std::pair<size_t, size_t>> tasks = grid_tasks(basp);
-          // See the restricted driver above for why every partial -- Fock
-          // matrices and energy sums alike -- is summed in thread order
-          // rather than folded in under a critical section.
-          const int nthread = helfem_omp_max_threads();
+          const bool nested = helfem_omp_in_parallel();
+          const int nthread = nested ? 1 : helfem_omp_max_threads();
+          if (!nested) ensure_workers(nthread);
           std::vector<helfem::Matrix> Hapart(nthread), Hbpart(nthread);
           std::vector<double> excp(nthread, 0.0), ekinp(nthread, 0.0), nelp(nthread, 0.0);
 #ifdef _OPENMP
-#pragma omp parallel
+#pragma omp parallel if(!nested)
 #endif
           {
-            DFTGridWorker grid(basp,lang,mang);
+            DFTGridWorker local_fallback;
+            const int tid = nested ? 0 : helfem_omp_thread_num();
+            if (nested || tid >= (int) workers_.size())
+              local_fallback = DFTGridWorker(basp, lang, mang);
+            DFTGridWorker & grid =
+                (!nested && tid < (int) workers_.size()) ? workers_[tid] : local_fallback;
             grid.check_grad_tau_lapl(x_func,c_func);
             grid.set_current(current);
-            const int tid = helfem_omp_thread_num();
             helfem::Matrix & Haloc = Hapart[tid];
             helfem::Matrix & Hbloc = Hbpart[tid];
             Haloc = helfem::Matrix::Zero(basp->Ndummy(),basp->Ndummy());
             Hbloc = helfem::Matrix::Zero(basp->Ndummy(),basp->Ndummy());
 
 #ifdef _OPENMP
-#pragma omp for
+#pragma omp for schedule(static)
 #endif
             for (long it = 0; it < (long) tasks.size(); it++) {
               const size_t iel = tasks[it].first, irad = tasks[it].second;
@@ -225,24 +243,48 @@ namespace helfem {
       }
 
       void DFTGrid::eval_Fxc_response(int x_func, const helfem::Vector & x_pars, int c_func, const helfem::Vector & c_pars, const helfem::Matrix & P_e, const std::vector<helfem::Matrix> & dP_e, std::vector<helfem::Matrix> & dH_e, double thr) {
+        if ((x_func > 0 && ::laplacian_needed(x_func)) || (c_func > 0 && ::laplacian_needed(c_func)))
+          throw std::logic_error("Laplacian not implemented.\n");
         dH_e.assign(dP_e.size(), helfem::Matrix());
         if(dP_e.empty())
           return;
 
-        std::vector<helfem::Matrix> dH(dP_e.size(), helfem::Matrix::Zero(basp->Ndummy(),basp->Ndummy()));
+        const size_t nt = dP_e.size();
+        const Eigen::Index ndum = (Eigen::Index) basp->Ndummy();
+        std::vector<helfem::Matrix> dH(nt, helfem::Matrix::Zero(ndum, ndum));
         {
-          DFTGridWorker grid(basp,lang,mang);
-          grid.check_grad_tau_lapl(x_func,c_func);
-          grid.set_current(current);
-
           // Loop-invariant: expand once, not once per grid point.
           const helfem::Matrix P_exp(basp->expand_boundaries(P_e));
-          std::vector<helfem::Matrix> dP_exp(dP_e.size());
-          for(size_t ip=0;ip<dP_e.size();ip++)
+          std::vector<helfem::Matrix> dP_exp(nt);
+          for(size_t ip=0;ip<nt;ip++)
             dP_exp[ip]=basp->expand_boundaries(dP_e[ip]);
 
-          for(size_t iel=0;iel<basp->rad_Nel();iel++) {
-            for(size_t irad=0;irad<(size_t) basp->r(iel).size();irad++) {
+          const std::vector<std::pair<size_t, size_t>> tasks = grid_tasks(basp);
+          const bool check_dfields = (getenv("HELFEM_CHECK_DFIELDS") != nullptr);
+          const bool nested = helfem_omp_in_parallel();
+          const int nthread = nested ? 1 : helfem_omp_max_threads();
+          if (!nested) ensure_workers(nthread);
+          std::vector<std::vector<helfem::Matrix>> dHpart(nthread);
+
+#ifdef _OPENMP
+#pragma omp parallel if(!nested)
+#endif
+          {
+            DFTGridWorker local_fallback;
+            const int tid = nested ? 0 : helfem_omp_thread_num();
+            if (nested || tid >= (int) workers_.size())
+              local_fallback = DFTGridWorker(basp, lang, mang);
+            DFTGridWorker & grid =
+                (!nested && tid < (int) workers_.size()) ? workers_[tid] : local_fallback;
+            grid.check_grad_tau_lapl(x_func,c_func);
+            grid.set_current(current);
+            dHpart[tid].assign(nt, helfem::Matrix::Zero(ndum, ndum));
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (long it = 0; it < (long) tasks.size(); it++) {
+              const size_t iel = tasks[it].first, irad = tasks[it].second;
               grid.compute_bf(iel,irad);
               grid.update_density(P_exp);
               // init_xc allocates the potential buffers the response is
@@ -255,22 +297,25 @@ namespace helfem {
                 grid.compute_vxc_fxc(x_func, x_pars, thr);
               if(c_func>0)
                 grid.compute_vxc_fxc(c_func, c_pars, thr);
-              for(size_t ip=0;ip<dP_exp.size();ip++) {
+              for(size_t ip=0;ip<nt;ip++) {
                 helfem::Matrix drho, dgrho, dtau, djp;
                 grid.eval_response_fields(dP_exp[ip], drho, dgrho, dtau, djp);
-                if(getenv("HELFEM_CHECK_DFIELDS")) {
-                  // The perturbed fields are linear in the perturbation,
-                  // so they must equal a central difference of the
-                  // reference ones. This isolates eval_response_fields
-                  // from the kernel and the assembly.
+                if(check_dfields) {
+#ifdef _OPENMP
+#pragma omp critical(helfem_dfields_diat)
+#endif
                   grid.check_response_fields(P_exp, dP_exp[ip], drho, dgrho, dtau, djp);
                   grid.update_density(P_exp);
                 }
                 grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau, djp);
-                grid.eval_Fxc(dH[ip]);
+                grid.eval_Fxc(dHpart[tid][ip]);
               }
             }
           }
+          for (int t = 0; t < nthread; t++)
+            if (!dHpart[t].empty())
+              for (size_t ip = 0; ip < nt; ip++)
+                dH[ip] += dHpart[t][ip];
         }
         for(size_t ip=0;ip<dH.size();ip++)
           dH_e[ip]=basp->remove_boundaries(dH[ip]);
@@ -299,6 +344,8 @@ namespace helfem {
       }
 
       void DFTGrid::eval_Fxc_response(int x_func, const helfem::Vector & x_pars, int c_func, const helfem::Vector & c_pars, const helfem::Matrix & Pa_e, const helfem::Matrix & Pb_e, const std::vector<helfem::Matrix> & dPa_e, const std::vector<helfem::Matrix> & dPb_e, std::vector<helfem::Matrix> & dHa_e, std::vector<helfem::Matrix> & dHb_e, double thr) {
+        if ((x_func > 0 && ::laplacian_needed(x_func)) || (c_func > 0 && ::laplacian_needed(c_func)))
+          throw std::logic_error("Laplacian not implemented.\n");
         dHa_e.assign(dPa_e.size(), helfem::Matrix());
         dHb_e.assign(dPa_e.size(), helfem::Matrix());
         if(dPa_e.empty())
@@ -306,23 +353,46 @@ namespace helfem {
         if(dPb_e.size()!=dPa_e.size())
           throw std::logic_error("Got a different number of alpha and beta perturbations.\n");
 
-        std::vector<helfem::Matrix> dHa(dPa_e.size(), helfem::Matrix::Zero(basp->Ndummy(),basp->Ndummy()));
-        std::vector<helfem::Matrix> dHb(dPa_e.size(), helfem::Matrix::Zero(basp->Ndummy(),basp->Ndummy()));
+        const size_t nt = dPa_e.size();
+        const Eigen::Index ndum = (Eigen::Index) basp->Ndummy();
+        std::vector<helfem::Matrix> dHa(nt, helfem::Matrix::Zero(ndum, ndum));
+        std::vector<helfem::Matrix> dHb(nt, helfem::Matrix::Zero(ndum, ndum));
         {
-          DFTGridWorker grid(basp,lang,mang);
-          grid.check_grad_tau_lapl(x_func,c_func);
-          grid.set_current(current);
-
           const helfem::Matrix Pa_exp(basp->expand_boundaries(Pa_e));
           const helfem::Matrix Pb_exp(basp->expand_boundaries(Pb_e));
-          std::vector<helfem::Matrix> dPa_exp(dPa_e.size()), dPb_exp(dPa_e.size());
-          for(size_t ip=0;ip<dPa_e.size();ip++) {
+          std::vector<helfem::Matrix> dPa_exp(nt), dPb_exp(nt);
+          for(size_t ip=0;ip<nt;ip++) {
             dPa_exp[ip]=basp->expand_boundaries(dPa_e[ip]);
             dPb_exp[ip]=basp->expand_boundaries(dPb_e[ip]);
           }
 
-          for(size_t iel=0;iel<basp->rad_Nel();iel++) {
-            for(size_t irad=0;irad<(size_t) basp->r(iel).size();irad++) {
+          const std::vector<std::pair<size_t, size_t>> tasks = grid_tasks(basp);
+          const bool check_dfields = (getenv("HELFEM_CHECK_DFIELDS") != nullptr);
+          const bool nested = helfem_omp_in_parallel();
+          const int nthread = nested ? 1 : helfem_omp_max_threads();
+          if (!nested) ensure_workers(nthread);
+          std::vector<std::vector<helfem::Matrix>> dHapart(nthread), dHbpart(nthread);
+
+#ifdef _OPENMP
+#pragma omp parallel if(!nested)
+#endif
+          {
+            DFTGridWorker local_fallback;
+            const int tid = nested ? 0 : helfem_omp_thread_num();
+            if (nested || tid >= (int) workers_.size())
+              local_fallback = DFTGridWorker(basp, lang, mang);
+            DFTGridWorker & grid =
+                (!nested && tid < (int) workers_.size()) ? workers_[tid] : local_fallback;
+            grid.check_grad_tau_lapl(x_func,c_func);
+            grid.set_current(current);
+            dHapart[tid].assign(nt, helfem::Matrix::Zero(ndum, ndum));
+            dHbpart[tid].assign(nt, helfem::Matrix::Zero(ndum, ndum));
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (long it = 0; it < (long) tasks.size(); it++) {
+              const size_t iel = tasks[it].first, irad = tasks[it].second;
               grid.compute_bf(iel,irad);
               grid.update_density(Pa_exp,Pb_exp);
               grid.init_xc();
@@ -331,19 +401,28 @@ namespace helfem {
                 grid.compute_vxc_fxc(x_func, x_pars, thr);
               if(c_func>0)
                 grid.compute_vxc_fxc(c_func, c_pars, thr);
-              for(size_t ip=0;ip<dPa_exp.size();ip++) {
+              for(size_t ip=0;ip<nt;ip++) {
                 helfem::Matrix drho, dgrho, dtau, djp;
                 grid.eval_response_fields(dPa_exp[ip], dPb_exp[ip], drho, dgrho, dtau, djp);
-                if(getenv("HELFEM_CHECK_DFIELDS")) {
+                if(check_dfields) {
+#ifdef _OPENMP
+#pragma omp critical(helfem_dfields_diat)
+#endif
                   grid.check_response_fields(Pa_exp, Pb_exp, dPa_exp[ip], dPb_exp[ip],
                                               drho, dgrho, dtau, djp);
                   grid.update_density(Pa_exp,Pb_exp);
                 }
                 grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau, djp);
-                grid.eval_Fxc(dHa[ip],dHb[ip],true);
+                grid.eval_Fxc(dHapart[tid][ip],dHbpart[tid][ip],true);
               }
             }
           }
+          for (int t = 0; t < nthread; t++)
+            if (!dHapart[t].empty())
+              for (size_t ip = 0; ip < nt; ip++) {
+                dHa[ip] += dHapart[t][ip];
+                dHb[ip] += dHbpart[t][ip];
+              }
         }
         for(size_t ip=0;ip<dHa.size();ip++) {
           dHa_e[ip]=basp->remove_boundaries(dHa[ip]);

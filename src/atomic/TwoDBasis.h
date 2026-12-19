@@ -19,6 +19,7 @@
 #include <limits>
 #include "../general/model_potential.h"
 #include "../general/sap.h"
+#include "../general/gaunt.h"
 #include <helfem/Matrix.h>
 #include <helfem/RadialBasis.h>
 
@@ -126,6 +127,10 @@ namespace helfem {
         std::vector<helfem::Mat<T>> rs_chol;
         /// Primitive range-separated two-electron integrals: <Nel^2 * (2L+1)> sorted for exchange
         std::vector<helfem::Mat<T>> rs_ktei;
+        /// Cached Gaunt coefficient table for coulomb / exchange / rs_exchange
+        gaunt::GauntT<T> gaunt_;
+        bool gaunt_ready_ = false;
+        void ensure_gaunt();
 
         /// Add a radial block onto the (iang, jang) angular submatrix
         void add_sub(helfem::Mat<T> & M, size_t iang, size_t jang, const helfem::Mat<T> & Msub) const;

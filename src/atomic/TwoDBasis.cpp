@@ -768,7 +768,17 @@ namespace helfem {
       }
 
       template <typename T>
+      void TwoDBasisT<T>::ensure_gaunt() {
+        if(!gaunt_ready_) {
+          int gmax(std::max(lval_.maxCoeff(), mval_.maxCoeff()));
+          gaunt_ = gaunt::GauntT<T>(gmax, 2*gmax, gmax);
+          gaunt_ready_ = true;
+        }
+      }
+
+      template <typename T>
       void TwoDBasisT<T>::compute_tei(bool exchange) {
+        ensure_gaunt();
         // Delegate to the shared cache builders in CoulombExchangeFE.h.
         // The bare-Coulomb defaults (yukawa=false, lambda=0) populate
         // disjoint_L / disjoint_m1L from radial.radial_integral and
@@ -798,6 +808,7 @@ namespace helfem {
 
       template <typename T>
       void TwoDBasisT<T>::compute_yukawa(T lambda_) {
+        ensure_gaunt();
         lambda = lambda_;
         yukawa = true;
         const int N_L = 2 * lval_.maxCoeff() + 1;
@@ -822,6 +833,7 @@ namespace helfem {
 
       template <typename T>
       void TwoDBasisT<T>::compute_erfc(T mu) {
+        ensure_gaunt();
         lambda = mu;
         yukawa = false;
         // Erfc kernel doesn't factorise -- no disjoint integrals; all
@@ -842,94 +854,116 @@ namespace helfem {
         const helfem::Mat<T> & P = P0_in;
 
         // Number of radial elements
-        size_t Nel(radial_.Nel());
+        const size_t Nel(radial_.Nel());
         // Number of radial functions
         const Eigen::Index Nrad = static_cast<Eigen::Index>(radial_.Nbf());
-        // Gaunt coefficient table
-        int gmax(std::max(lval_.maxCoeff(),mval_.maxCoeff()));
-        gaunt::GauntT<T> gaunt(gmax,2*gmax,gmax);
+        const size_t Nang = static_cast<size_t>(lval_.size());
+        const int N_L = 2 * lval_.maxCoeff() + 1;
+        // Cached Gaunt coefficient table
+        const gaunt::GauntT<T> & gaunt = gaunt_;
 
         // maximal M value
-        int Mmax=mval_.maxCoeff()-mval_.minCoeff();
+        const int Mmax = mval_.maxCoeff() - mval_.minCoeff();
 
-        // Radial helper matrices
-        std::vector< std::vector<helfem::Mat<T>> > Paux(2*lval_.maxCoeff()+1);
-        for(int L=0;L<(int) Paux.size();L++) {
-          Paux[L].resize(2*Mmax+1);
-          for(int M=-std::min(L,Mmax);M<=std::min(L,Mmax);M++) {
-            Paux[L][M+Mmax] = helfem::Mat<T>::Zero(Nrad,Nrad);
+        // Screen nonzero density blocks once; symmetric/block-sparse densities
+        // and single-block response probes leave most angular blocks empty.
+        std::vector<std::pair<size_t, size_t>> nz_pairs;
+        for(size_t kang=0;kang<Nang;kang++)
+          for(size_t lang=0;lang<Nang;lang++) {
+            const auto blk = P.block(static_cast<Eigen::Index>(kang)*Nrad,
+                                     static_cast<Eigen::Index>(lang)*Nrad,
+                                     Nrad, Nrad);
+            if(blk.cwiseAbs().maxCoeff() != T(0))
+              nz_pairs.emplace_back(kang, lang);
           }
+
+        // Radial helper matrices (allocated lazily only for active (L, M))
+        std::vector< std::vector<helfem::Mat<T>> > Paux((size_t) N_L);
+        std::vector< std::vector<char> > active_LM((size_t) N_L);
+        for(int L=0;L<N_L;L++) {
+          Paux[L].resize((size_t) (2*Mmax+1));
+          active_LM[L].assign((size_t) (2*Mmax+1), 0);
         }
 
-        // Form radial helpers: contract ket
-        for(size_t kang=0;kang<(size_t) lval_.size();kang++) {
-          for(size_t lang=0;lang<(size_t) lval_.size();lang++) {
-            // l and m values
-            int lk(lval_(kang));
-            int mk(mval_(kang));
-            int ll(lval_(lang));
-            int ml(mval_(lang));
-            // RH m value
-            int M(mk-ml);
-            // M values match. Loop over possible couplings
-            int Lmin=std::max(std::abs(lk-ll),abs(M));
-            int Lmax=lk+ll;
-            for(int L=Lmin;L<=Lmax;L++) {
-              // Calculate coupling coefficient
-              T cpl(gaunt.coeff(lk,mk,L,M,ll));
-              // Increment
-              Paux[L][M+Mmax]+=cpl*P.block(static_cast<Eigen::Index>(kang)*Nrad,static_cast<Eigen::Index>(lang)*Nrad,Nrad,Nrad);
+        // Form radial helpers: contract ket over nonzero density blocks only
+        for(const auto & pr : nz_pairs) {
+          const size_t kang = pr.first;
+          const size_t lang = pr.second;
+          const int lk(lval_(kang)), mk(mval_(kang));
+          const int ll(lval_(lang)), ml(mval_(lang));
+          const int M(mk - ml);
+          const int Lmin = std::max(std::abs(lk - ll), std::abs(M));
+          const int Lmax = lk + ll;
+          const auto Pblk = P.block(static_cast<Eigen::Index>(kang)*Nrad,
+                                    static_cast<Eigen::Index>(lang)*Nrad,
+                                    Nrad, Nrad);
+          for(int L=Lmin;L<=Lmax;L++) {
+            const T cpl(gaunt.coeff(lk, mk, L, M, ll));
+            if(cpl == T(0)) continue;
+            const size_t im = (size_t) (M + Mmax);
+            if(!active_LM[L][im]) {
+              Paux[L][im] = cpl * Pblk;
+              active_LM[L][im] = 1;
+            } else {
+              Paux[L][im] += cpl * Pblk;
             }
           }
         }
 
-        // Helper matrices
-        std::vector< std::vector<helfem::Mat<T>> > Jaux(2*lval_.maxCoeff()+1);
-        for(int L=0;L<(int) Jaux.size();L++) {
-          Jaux[L].resize(2*Mmax+1);
-          for(int M=-std::min(L,Mmax);M<=std::min(L,Mmax);M++) {
-            Jaux[L][M+Mmax] = helfem::Mat<T>::Zero(Nrad,Nrad);
-          }
-        }
-        // Contract integrals. Per (L, M), delegate the FE assembly to
-        // the shared helper with our SCF-cached per-(L, iel) integrals.
-        for(int L=0;L<(int) Paux.size();L++) {
-          const T Lfac=T(4)*utils::pi<T>()/T(2*L+1);
+        // Collect active (L, M) multipoles for balanced parallel contraction
+        std::vector<std::pair<int, int>> active_list;
+        for(int L=0;L<N_L;L++)
+          for(int M=-std::min(L,Mmax);M<=std::min(L,Mmax);M++)
+            if(active_LM[L][(size_t) (M + Mmax)])
+              active_list.emplace_back(L, M);
+
+        std::vector< std::vector<helfem::Mat<T>> > Jaux((size_t) N_L);
+        for(int L=0;L<N_L;L++)
+          Jaux[L].resize((size_t) (2*Mmax+1));
+
+        // Contract active multipoles in parallel; each writes its own Jaux[L][M]
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for(long idx=0;idx<(long) active_list.size();idx++) {
+          const int L = active_list[(size_t) idx].first;
+          const int M = active_list[(size_t) idx].second;
+          const T Lfac = T(4)*utils::pi<T>()/T(2*L+1);
           auto rs = [&,L](size_t iel) -> const helfem::Mat<T> & {
-            return disjoint_L[L*Nel+iel];
+            return disjoint_L[(size_t) L*Nel+iel];
           };
           auto rb = [&,L](size_t iel) -> const helfem::Mat<T> & {
-            return disjoint_m1L[L*Nel+iel];
+            return disjoint_m1L[(size_t) L*Nel+iel];
           };
           auto tw = [&,L](size_t iel) -> const helfem::Mat<T> & {
-            return prim_chol[(size_t) L * Nel + iel];
+            return prim_chol[(size_t) L*Nel+iel];
           };
-          for(int M=-std::min(L,Mmax);M<=std::min(L,Mmax);M++) {
-            Jaux[L][M+Mmax] += Lfac *
-              helfem::atomic::basis::assemble_J_FE_one_multipole_cached_chol(
-                radial_, rs, rb, tw, Paux[L][M+Mmax]);
-          }
+          Jaux[L][(size_t) (M + Mmax)] = Lfac *
+            helfem::atomic::basis::assemble_J_FE_one_multipole_cached_chol(
+              radial_, rs, rb, tw, Paux[L][(size_t) (M + Mmax)]);
         }
 
-        // Full Coulomb matrix
-        helfem::Mat<T> J = helfem::Mat<T>::Zero(Ndummy(),Ndummy());
-        for(size_t iang=0;iang<(size_t) lval_.size();iang++) {
-          for(size_t jang=0;jang<(size_t) lval_.size();jang++) {
-            // l and m values
-            int li(lval_(iang));
-            int mi(mval_(iang));
-            int lj(lval_(jang));
-            int mj(mval_(jang));
-            // LH m value
-            int M(mj-mi);
-
-            int Lmin=std::max(std::abs(lj-li),abs(M));
-            int Lmax=lj+li;
+        // Full Coulomb matrix: each iang writes its own block row independently
+        helfem::Mat<T> J = helfem::Mat<T>::Zero(Ndummy(), Ndummy());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for(size_t iang=0;iang<Nang;iang++) {
+          const int li(lval_(iang)), mi(mval_(iang));
+          for(size_t jang=0;jang<Nang;jang++) {
+            const int lj(lval_(jang)), mj(mval_(jang));
+            const int M(mj - mi);
+            if(std::abs(M) > Mmax) continue;
+            const size_t im = (size_t) (M + Mmax);
+            const int Lmin = std::max(std::abs(lj - li), std::abs(M));
+            const int Lmax = lj + li;
             for(int L=Lmin;L<=Lmax;L++) {
-              // Coupling
-              T cpl(gaunt.coeff(lj,mj,L,M,li));
-              if(cpl!=T(0)) {
-                J.block(static_cast<Eigen::Index>(iang)*Nrad,static_cast<Eigen::Index>(jang)*Nrad,Nrad,Nrad)+=cpl*Jaux[L][M+Mmax];
+              if(!active_LM[L][im]) continue;
+              const T cpl(gaunt.coeff(lj, mj, L, M, li));
+              if(cpl != T(0)) {
+                J.block(static_cast<Eigen::Index>(iang)*Nrad,
+                        static_cast<Eigen::Index>(jang)*Nrad,
+                        Nrad, Nrad) += cpl * Jaux[L][im];
               }
             }
           }
@@ -947,95 +981,85 @@ namespace helfem {
         // the identity), so the Eigen density is used directly.
         const helfem::Mat<T> & P = P0_in;
 
-        // Gaunt coefficient table
-        int gmax(std::max(lval_.maxCoeff(),mval_.maxCoeff()));
-        gaunt::GauntT<T> gaunt(gmax,2*gmax,gmax);
+        // Cached Gaunt coefficient table
+        const gaunt::GauntT<T> & gaunt = gaunt_;
 
         // Number of radial elements
-        size_t Nel(radial_.Nel());
+        const size_t Nel(radial_.Nel());
         // Number of radial basis functions
         const Eigen::Index Nrad = static_cast<Eigen::Index>(radial_.Nbf());
+        const size_t Nang = static_cast<size_t>(lval_.size());
+        const size_t N_L = static_cast<size_t>(2*lval_.maxCoeff()+1);
 
-        // Density-block screening threshold. eps(T) rather than DBL_EPSILON:
-        // at T = double this is the same 10*DBL_EPSILON it always was, and at
-        // higher T it tightens with the arithmetic instead of throwing away
-        // blocks that are now perfectly resolvable.
+        // Density-block screening threshold
         const T bdens_thr = T(10)*std::numeric_limits<T>::epsilon();
 
-        // Full exchange matrix
-        helfem::Mat<T> K = helfem::Mat<T>::Zero(Ndummy(),Ndummy());
+        // Precompute nonzero (iang, lang) blocks bucketed by dm = m_i - m_l.
+        // The m selection rule M = m_j - m_i = m_k - m_l implies m_j - m_k = m_i - m_l,
+        // so output block (jang, kang) only couples to bucket dm = m_j - m_k.
+        const int mabs = std::max(std::abs(mval_.maxCoeff()), std::abs(mval_.minCoeff()));
+        const int dmoff = 2 * mabs;
+        std::vector<std::vector<std::pair<size_t, size_t>>> pairs_by_dm((size_t) (4*mabs + 1));
+        for(size_t iang=0;iang<Nang;iang++)
+          for(size_t lang=0;lang<Nang;lang++) {
+            const T bdens(P.block(static_cast<Eigen::Index>(iang)*Nrad,
+                                  static_cast<Eigen::Index>(lang)*Nrad,
+                                  Nrad, Nrad).norm());
+            if(bdens >= bdens_thr)
+              pairs_by_dm[(size_t) (mval_(iang) - mval_(lang) + dmoff)].emplace_back(iang, lang);
+          }
 
-        // Per-element K assembly is delegated to
-        // assemble_K_FE_one_multipole_cached_chol -- no per-thread scratch
-        // needed here, the helper allocates its own.
+        // Full exchange matrix
+        helfem::Mat<T> K = helfem::Mat<T>::Zero(Ndummy(), Ndummy());
+
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
         {
 #ifdef _OPENMP
-#pragma omp for collapse(2)
+#pragma omp for collapse(2) schedule(static)
 #endif
-          for(size_t jang=0;jang<(size_t) lval_.size();jang++) {
-            for(size_t kang=0;kang<(size_t) lval_.size();kang++) {
-              int lj(lval_(jang));
-              int mj(mval_(jang));
+          for(size_t jang=0;jang<Nang;jang++) {
+            for(size_t kang=0;kang<Nang;kang++) {
+              const int lj(lval_(jang)), mj(mval_(jang));
+              const int lk(lval_(kang)), mk(mval_(kang));
+              const auto & bucket = pairs_by_dm[(size_t) (mj - mk + dmoff)];
+              if(bucket.empty())
+                continue;
 
-              int lk(lval_(kang));
-              int mk(mval_(kang));
-
-              // Form radial helpers
-              size_t N_L(2*lval_.maxCoeff()+1);
               std::vector<helfem::Mat<T>> Rmat(N_L);
-              for(size_t i=0;i<N_L;i++) {
-                Rmat[i] = helfem::Mat<T>::Zero(Nrad,Nrad);
-              }
-              // Is there a coupling to the channel?
-              std::vector<bool> couple(N_L,false);
+              std::vector<char> couple(N_L, 0);
 
-              // Perform angular sums
-              for(size_t iang=0;iang<(size_t) lval_.size();iang++) {
-                int li(lval_(iang));
-                int mi(mval_(iang));
+              for(const auto & pr : bucket) {
+                const size_t iang = pr.first;
+                const size_t lang = pr.second;
+                const int li(lval_(iang)), mi(mval_(iang));
+                const int ll(lval_(lang)), ml(mval_(lang));
+                const int M(mj - mi);
+                const int Lmin = std::max(std::max(std::abs(li-lj), std::abs(lk-ll)), std::abs(M));
+                const int Lmax = std::min(li+lj, lk+ll);
+                const auto Pblk = P.block(static_cast<Eigen::Index>(iang)*Nrad,
+                                          static_cast<Eigen::Index>(lang)*Nrad,
+                                          Nrad, Nrad);
 
-                for(size_t lang=0;lang<(size_t) lval_.size();lang++) {
-                  int ll(lval_(lang));
-                  int ml(mval_(lang));
-
-                  // LH m value
-                  int M(mj-mi);
-                  // RH m value
-                  int Mp(mk-ml);
-                  if(M!=Mp)
-                    continue;
-
-                  // Do we have any density in this block?
-                  T bdens(P.block(static_cast<Eigen::Index>(iang)*Nrad,static_cast<Eigen::Index>(lang)*Nrad,Nrad,Nrad).norm());
-                  if(bdens<bdens_thr)
-                    continue;
-
-                  // M values match. Loop over possible couplings
-                  int Lmin=std::max(std::max(std::abs(li-lj),std::abs(lk-ll)),abs(M));
-                  int Lmax=std::min(li+lj,lk+ll);
-
-                  for(int L=Lmin;L<=Lmax;L++) {
-                    // Calculate total coupling coefficient
-                    T cpl(gaunt.coeff(lj,mj,L,M,li)*gaunt.coeff(lk,mk,L,M,ll));
-                    if(cpl==T(0))
-                      continue;
-
-                    // L factor
-                    T Lfac=T(4)*utils::pi<T>()/T(2*L+1);
-                    Rmat[L]+=(Lfac*cpl)*P.block(static_cast<Eigen::Index>(iang)*Nrad,static_cast<Eigen::Index>(lang)*Nrad,Nrad,Nrad);
-                    couple[L]=true;
+                for(int L=Lmin;L<=Lmax;L++) {
+                  const T cpl(gaunt.coeff(lj,mj,L,M,li)*gaunt.coeff(lk,mk,L,M,ll));
+                  if(cpl == T(0)) continue;
+                  const T Lfac = T(4)*utils::pi<T>()/T(2*L+1);
+                  if(!couple[(size_t) L]) {
+                    Rmat[(size_t) L] = (Lfac*cpl)*Pblk;
+                    couple[(size_t) L] = 1;
+                  } else {
+                    Rmat[(size_t) L] += (Lfac*cpl)*Pblk;
                   }
                 }
               }
 
-              // Per-L K assembly via the shared FE helper, accumulated
-              // into the (jang, kang) angular block of K.
               helfem::Mat<T> K_block = helfem::Mat<T>::Zero(Nrad, Nrad);
+              bool any = false;
               for(size_t L=0; L<N_L; ++L) {
                 if(!couple[L]) continue;
+                any = true;
                 const size_t Lc = L;
                 auto rs = [&,Lc](size_t iel) -> const helfem::Mat<T> & {
                   return disjoint_L[Lc*Nel+iel];
@@ -1046,13 +1070,13 @@ namespace helfem {
                 auto kt = [&,Lc](size_t iel) -> const helfem::Mat<T> & {
                   return prim_chol[(size_t) Lc * Nel + iel];
                 };
-                // RI-K on the J-ordered Cholesky factor: K_ac = sum_p M_p P M_p'.
-                // The exchange-ordered tensor is full rank, so this is the only
-                // way to compress K -- and it means none needs to be stored.
                 K_block += helfem::atomic::basis::assemble_K_FE_one_multipole_cached_chol(
                     radial_, rs, rb, kt, Rmat[Lc]);
               }
-              K.block(static_cast<Eigen::Index>(jang)*Nrad, static_cast<Eigen::Index>(kang)*Nrad, Nrad, Nrad) -= K_block;
+              if(any)
+                K.block(static_cast<Eigen::Index>(jang)*Nrad,
+                        static_cast<Eigen::Index>(kang)*Nrad,
+                        Nrad, Nrad) -= K_block;
             }
           }
         }
@@ -1065,96 +1089,79 @@ namespace helfem {
         if(!rs_ktei.size() && !rs_chol.size())
           throw std::logic_error("Primitive teis have not been computed!\n");
 
-        // No boundary reduction in the atomic basis (expand/remove are
-        // the identity), so the Eigen density is used directly.
         const helfem::Mat<T> & P = P0_in;
+        const gaunt::GauntT<T> & gaunt = gaunt_;
 
-        // Gaunt coefficient table
-        int gmax(std::max(lval_.maxCoeff(),mval_.maxCoeff()));
-        gaunt::GauntT<T> gaunt(gmax,2*gmax,gmax);
-
-        // Number of radial elements
-        size_t Nel(radial_.Nel());
-        // Number of radial basis functions
+        const size_t Nel(radial_.Nel());
         const Eigen::Index Nrad = static_cast<Eigen::Index>(radial_.Nbf());
-
+        const size_t Nang = static_cast<size_t>(lval_.size());
+        const size_t N_L = static_cast<size_t>(2*lval_.maxCoeff()+1);
         const T bdens_thr = T(10)*std::numeric_limits<T>::epsilon();
 
-        // Full exchange matrix
-        helfem::Mat<T> K = helfem::Mat<T>::Zero(Ndummy(),Ndummy());
+        const int mabs = std::max(std::abs(mval_.maxCoeff()), std::abs(mval_.minCoeff()));
+        const int dmoff = 2 * mabs;
+        std::vector<std::vector<std::pair<size_t, size_t>>> pairs_by_dm((size_t) (4*mabs + 1));
+        for(size_t iang=0;iang<Nang;iang++)
+          for(size_t lang=0;lang<Nang;lang++) {
+            const T bdens(P.block(static_cast<Eigen::Index>(iang)*Nrad,
+                                  static_cast<Eigen::Index>(lang)*Nrad,
+                                  Nrad, Nrad).norm());
+            if(bdens >= bdens_thr)
+              pairs_by_dm[(size_t) (mval_(iang) - mval_(lang) + dmoff)].emplace_back(iang, lang);
+          }
 
-        // Per-element K assembly is delegated to the cached helpers
-        // in CoulombExchangeFE.h -- no per-thread scratch needed.
+        helfem::Mat<T> K = helfem::Mat<T>::Zero(Ndummy(), Ndummy());
+
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
         {
 #ifdef _OPENMP
-#pragma omp for collapse(2)
+#pragma omp for collapse(2) schedule(static)
 #endif
-          for(size_t jang=0;jang<(size_t) lval_.size();jang++) {
-            for(size_t kang=0;kang<(size_t) lval_.size();kang++) {
-              int lj(lval_(jang));
-              int mj(mval_(jang));
+          for(size_t jang=0;jang<Nang;jang++) {
+            for(size_t kang=0;kang<Nang;kang++) {
+              const int lj(lval_(jang)), mj(mval_(jang));
+              const int lk(lval_(kang)), mk(mval_(kang));
+              const auto & bucket = pairs_by_dm[(size_t) (mj - mk + dmoff)];
+              if(bucket.empty())
+                continue;
 
-              int lk(lval_(kang));
-              int mk(mval_(kang));
-
-              // Form radial helpers
-              size_t N_L(2*lval_.maxCoeff()+1);
               std::vector<helfem::Mat<T>> Rmat(N_L);
-              for(size_t i=0;i<N_L;i++) {
-                Rmat[i] = helfem::Mat<T>::Zero(Nrad,Nrad);
-              }
-              // Is there a coupling to the channel?
-              std::vector<bool> couple(N_L,false);
+              std::vector<char> couple(N_L, 0);
 
-              // Perform angular sums
-              for(size_t iang=0;iang<(size_t) lval_.size();iang++) {
-                int li(lval_(iang));
-                int mi(mval_(iang));
+              for(const auto & pr : bucket) {
+                const size_t iang = pr.first;
+                const size_t lang = pr.second;
+                const int li(lval_(iang)), mi(mval_(iang));
+                const int ll(lval_(lang)), ml(mval_(lang));
+                const int M(mj - mi);
+                const int Lmin = std::max(std::max(std::abs(li-lj), std::abs(lk-ll)), std::abs(M));
+                const int Lmax = std::min(li+lj, lk+ll);
+                const auto Pblk = P.block(static_cast<Eigen::Index>(iang)*Nrad,
+                                          static_cast<Eigen::Index>(lang)*Nrad,
+                                          Nrad, Nrad);
 
-                for(size_t lang=0;lang<(size_t) lval_.size();lang++) {
-                  int ll(lval_(lang));
-                  int ml(mval_(lang));
-
-                  // LH m value
-                  int M(mj-mi);
-                  // RH m value
-                  int Mp(mk-ml);
-                  if(M!=Mp)
-                    continue;
-
-                  // Do we have any density in this block?
-                  T bdens(P.block(static_cast<Eigen::Index>(iang)*Nrad,static_cast<Eigen::Index>(lang)*Nrad,Nrad,Nrad).norm());
-                  if(bdens<bdens_thr)
-                    continue;
-
-                  // M values match. Loop over possible couplings
-                  int Lmin=std::max(std::max(std::abs(li-lj),std::abs(lk-ll)),abs(M));
-                  int Lmax=std::min(li+lj,lk+ll);
-
-                  for(int L=Lmin;L<=Lmax;L++) {
-                    // Calculate total coupling coefficient
-                    T cpl(gaunt.coeff(lj,mj,L,M,li)*gaunt.coeff(lk,mk,L,M,ll));
-                    if(cpl==T(0))
-                      continue;
-
-                    // L factor
-                    T Lfac = yukawa ? T(4)*utils::pi<T>()*lambda
-                                    : T(4)*utils::pi<T>()*lambda/T(2*L+1);
-                    Rmat[L]+=(Lfac*cpl)*P.block(static_cast<Eigen::Index>(iang)*Nrad,static_cast<Eigen::Index>(lang)*Nrad,Nrad,Nrad);
-                    couple[L]=true;
+                for(int L=Lmin;L<=Lmax;L++) {
+                  const T cpl(gaunt.coeff(lj,mj,L,M,li)*gaunt.coeff(lk,mk,L,M,ll));
+                  if(cpl == T(0)) continue;
+                  const T Lfac = yukawa ? T(4)*utils::pi<T>()*lambda
+                                        : T(4)*utils::pi<T>()*lambda/T(2*L+1);
+                  if(!couple[(size_t) L]) {
+                    Rmat[(size_t) L] = (Lfac*cpl)*Pblk;
+                    couple[(size_t) L] = 1;
+                  } else {
+                    Rmat[(size_t) L] += (Lfac*cpl)*Pblk;
                   }
                 }
               }
 
-              if (yukawa) {
-                // Same FE structure as bare exchange: per-L cached
-                // helper, summed into the (jang, kang) angular block.
-                helfem::Mat<T> K_block = helfem::Mat<T>::Zero(Nrad, Nrad);
+              helfem::Mat<T> K_block = helfem::Mat<T>::Zero(Nrad, Nrad);
+              bool any = false;
+              if(yukawa) {
                 for(size_t L=0; L<N_L; ++L) {
                   if(!couple[L]) continue;
+                  any = true;
                   const size_t Lc = L;
                   auto rs = [&,Lc](size_t iel) -> const helfem::Mat<T> & {
                     return disjoint_iL[Lc*Nel+iel];
@@ -1168,14 +1175,10 @@ namespace helfem {
                   K_block += helfem::atomic::basis::assemble_K_FE_one_multipole_cached_chol(
                       radial_, rs, rb, kt, Rmat[Lc]);
                 }
-                K.block(static_cast<Eigen::Index>(jang)*Nrad, static_cast<Eigen::Index>(kang)*Nrad, Nrad, Nrad) -= K_block;
               } else {
-                // Erfc: rs_ktei has cross-element entries for every
-                // (iel, jel) pair -- delegate to the pairwise cached
-                // helper, summed over L into the (jang, kang) block.
-                helfem::Mat<T> K_block = helfem::Mat<T>::Zero(Nrad, Nrad);
                 for(size_t L=0; L<N_L; ++L) {
                   if(!couple[L]) continue;
+                  any = true;
                   const size_t Lc = L;
                   auto kt = [&,Lc](size_t iel, size_t jel) -> const helfem::Mat<T> & {
                     return rs_ktei[Nel*Nel*Lc + iel*Nel + jel];
@@ -1183,8 +1186,11 @@ namespace helfem {
                   K_block += helfem::atomic::basis::assemble_K_FE_one_multipole_cached_pairwise(
                       radial_, kt, Rmat[Lc]);
                 }
-                K.block(static_cast<Eigen::Index>(jang)*Nrad, static_cast<Eigen::Index>(kang)*Nrad, Nrad, Nrad) -= K_block;
               }
+              if(any)
+                K.block(static_cast<Eigen::Index>(jang)*Nrad,
+                        static_cast<Eigen::Index>(kang)*Nrad,
+                        Nrad, Nrad) -= K_block;
             }
           }
         }
