@@ -423,7 +423,7 @@ int main(int argc, char **argv) {
   auto scatter_block = [&](helfem::Matrix & dest, const helfem::Cube & blocks, size_t b) {
     const size_t k = b % nsym;
     const std::vector<Eigen::Index> & idx = dsym[k];
-    if (idx.empty()) return;
+    if (idx.empty() || blocks[b].size() == 0) return;
     // A mirrored block stands for two degenerate spatial orbitals (+m and
     // -m), and its maximum occupation counts both, so its density is
     // shared equally between them -- the cylindrically averaged density,

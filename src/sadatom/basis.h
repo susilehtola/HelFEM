@@ -68,8 +68,8 @@ namespace helfem {
         /// Destructor
         ~TwoDBasis();
 
-        /// Compute two-electron integrals
-        void compute_tei();
+        /// Compute two-electron integrals up to multipole Lmax (-1 = full 2*lmax)
+        void compute_tei(int Lmax = -1);
         /// Compute two-electron integrals
         void compute_yukawa(double lambda);
         /// Compute two-electron integrals

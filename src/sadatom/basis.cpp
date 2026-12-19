@@ -129,12 +129,16 @@ namespace helfem {
             [&](size_t iel) { return radial_.model_potential(pot, iel); });
       }
 
-      void TwoDBasis::compute_tei() {
+      void TwoDBasis::compute_tei(int Lmax) {
         // Delegate to the shared cache builders in CoulombExchangeFE.h
         // -- same path atomic::TwoDBasis uses. Bare Coulomb + in-element
         // In-element integrals kept as low-rank Cholesky factors (prim_chol);
         // K comes from RI, so no exchange-ordered tensor is built.
-        const int N_L = 2 * lval_.maxCoeff() + 1;
+        // Callers that only need Coulomb (e.g. aij, which has no exact
+        // exchange) can pass Lmax=0 to avoid building 2*lmax+1 multipoles.
+        const int full_Lmax = 2 * lval_.maxCoeff();
+        const int use_Lmax = (Lmax < 0) ? full_Lmax : std::min(Lmax, full_Lmax);
+        const int N_L = use_Lmax + 1;
         atomic::basis::compute_disjoint_radial_integrals(
             radial_, N_L, disjoint_L, disjoint_m1L);
         // In-element integrals in factorized form: T = L L', both J and K
@@ -219,6 +223,8 @@ namespace helfem {
 
         // Number of radial_ elements
         size_t Nel(radial_.Nel());
+        if(prim_chol.size() < (size_t)(2*gmax+1) * Nel)
+          throw std::logic_error("Exchange requested, but primitive teis were not computed up to 2*lmax!\n");
         // Number of radial_ basis functions
         size_t Nrad(radial_.Nbf());
         if((size_t) P[0].rows() != Nrad || (size_t) P[0].cols() != Nrad)
@@ -324,6 +330,8 @@ namespace helfem {
 
         // Number of radial_ elements
         size_t Nel(radial_.Nel());
+        if(prim_chol.size() < (size_t)(2*gmax+1) * Nel)
+          throw std::logic_error("Exchange requested, but primitive teis were not computed up to 2*lmax!\n");
         // Number of radial_ basis functions
         size_t Nrad(radial_.Nbf());
         if((size_t) P[0].rows() != Nrad || (size_t) P[0].cols() != Nrad)
@@ -1082,8 +1090,7 @@ namespace helfem {
             throw std::logic_error("Error initializing exchange functional!\n");
           }
           if(gga) {
-            xc_gga_vxc(&func, rhoa.size(), rho_libxc.data(), sigma_libxc.data(), vxc_wrk.data(), vsigma_wrk.data());
-            xc_gga_fxc(&func, rhoa.size(), rho_libxc.data(), sigma_libxc.data(), v2rho2_wrk.data(), v2rhosigma_wrk.data(), v2sigma2_wrk.data());
+            xc_gga_vxc_fxc(&func, rhoa.size(), rho_libxc.data(), sigma_libxc.data(), vxc_wrk.data(), vsigma_wrk.data(), v2rho2_wrk.data(), v2rhosigma_wrk.data(), v2sigma2_wrk.data());
             do_gga=true;
             vsigma+=vsigma_wrk;
             v2rhosigma+=v2rhosigma_wrk;
@@ -1111,8 +1118,7 @@ namespace helfem {
             throw std::logic_error("Error initializing correlation functional!\n");
           }
           if(gga) {
-            xc_gga_vxc(&func, rhoa.size(), rho_libxc.data(), sigma_libxc.data(), vxc_wrk.data(), vsigma_wrk.data());
-            xc_gga_fxc(&func, rhoa.size(), rho_libxc.data(), sigma_libxc.data(), v2rho2_wrk.data(), v2rhosigma_wrk.data(), v2sigma2_wrk.data());
+            xc_gga_vxc_fxc(&func, rhoa.size(), rho_libxc.data(), sigma_libxc.data(), vxc_wrk.data(), vsigma_wrk.data(), v2rho2_wrk.data(), v2rhosigma_wrk.data(), v2sigma2_wrk.data());
             do_gga=true;
             vsigma+=vsigma_wrk;
             v2rhosigma+=v2rhosigma_wrk;

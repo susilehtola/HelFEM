@@ -126,7 +126,7 @@ namespace helfem {
       double cur_thr = 0.0;
 
       /// Form tau~ for the density threshold thr; called by compute_xc
-      /// and compute_fxc, which hand it to libxc instead of tau.
+      /// and compute_vxc_fxc, which hand it to libxc instead of tau.
       helfem::Matrix & current_tau(double thr);
       /// Set the current-density response channels; the tail of
       /// set_response_potential when needs_current().
@@ -159,7 +159,7 @@ namespace helfem {
       /// the constant questions HelFEM asks about it.
       ///
       /// None of this changes over a run, but all of it used to be
-      /// rebuilt constantly: compute_xc and compute_fxc did their own
+      /// rebuilt constantly: compute_xc and compute_vxc_fxc did their own
       /// xc_func_init / xc_func_end on every element, is_gga_mgga did
       /// another pair on every call, and has_exc -- which does one too --
       /// sat inside the NaN guard's loop over QUADRATURE POINTS, so a
@@ -226,16 +226,17 @@ namespace helfem {
       /// vsigma / vtau / vlapl. pot=true also computes potentials.
       void compute_xc(int func_id, const helfem::Vector & params, double thr, bool pot = true);
 
-      /// Initialise the kernel buffer. Call between update_density and
-      /// compute_fxc, the same way init_xc precedes compute_xc.
+      /// Initialise the kernel buffer. Call before compute_vxc_fxc,
+      /// the same way init_xc precedes compute_xc.
       void init_fxc();
 
-      /// Accumulate one functional's second derivatives at the density
-      /// update_density last set: the density-density block for every
-      /// rung, plus the sigma blocks for a GGA and the tau blocks for a
-      /// meta-GGA. Works for LDA, GGA and meta-GGA functionals alike --
-      /// libxc has the entry point in every case.
-      void compute_fxc(int func_id, const helfem::Vector & params, double thr);
+      /// Combined first- and second-derivative evaluation in a single
+      /// libxc call (xc_{lda,gga,mgga}_vxc_fxc), skipping exc. Call after
+      /// init_xc() and init_fxc(); populates both the first-derivative
+      /// buffers (vxc, vsigma, vlapl, vtau, plus vtau0 when needs_current())
+      /// and the second-derivative kernel buffers, and sets the
+      /// do_gga / do_mgga_t / do_mgga_l flags.
+      void compute_vxc_fxc(int func_id, const helfem::Vector & params, double thr);
 
       /// Store the paramagnetic current of the density update_density
       /// just evaluated, and form tau~ from it. Workers call this at the

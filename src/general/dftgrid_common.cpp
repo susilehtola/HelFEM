@@ -35,6 +35,87 @@ extern "C" {
 namespace helfem {
   namespace dftgrid_common {
 
+    namespace {
+      // NaN-guard diagnostic (originally sadatom-only; unified here so
+      // atomic and diatomic get the same warning in both ground-state and
+      // response evaluations). Prints only; never modifies state.
+      void warn_xc_nans(int func_id, size_t N, bool polarized,
+                        bool gga, bool mgga_t, bool mgga_l,
+                        const helfem::Matrix & rho,
+                        const helfem::Matrix & sigma,
+                        const helfem::Matrix & lapl,
+                        const helfem::Matrix & tau,
+                        const helfem::Vector * exc_wrk,
+                        const helfem::Matrix * vxc_wrk,
+                        const helfem::Matrix * vsigma_wrk,
+                        const helfem::Matrix * vlapl_wrk,
+                        const helfem::Matrix * vtau_wrk) {
+        const bool have_exc = (exc_wrk != nullptr && exc_wrk->size() > 0);
+        const bool have_vxc = (vxc_wrk != nullptr && vxc_wrk->size() > 0);
+        const bool have_vsigma = (vsigma_wrk != nullptr && vsigma_wrk->size() > 0);
+        const bool have_vlapl = (vlapl_wrk != nullptr && vlapl_wrk->size() > 0);
+        const bool have_vtau = (vtau_wrk != nullptr && vtau_wrk->size() > 0);
+        for (size_t i = 0; i < N; ++i) {
+          const double e = have_exc ? (*exc_wrk)(i) : 0.0;
+          double rhoa = 0.0, rhob = 0.0;
+          double sigmaaa = 0.0, sigmaab = 0.0, sigmabb = 0.0;
+          double lapla = 0.0, laplb = 0.0, taua = 0.0, taub = 0.0;
+          double vrhoa = 0.0, vrhob = 0.0;
+          double vsigmaaa = 0.0, vsigmaab = 0.0, vsigmabb = 0.0;
+          double vlapla = 0.0, vlaplb = 0.0, vtaua = 0.0, vtaub = 0.0;
+          if (polarized) {
+            rhoa = rho(0, i); rhob = rho(1, i);
+            if (have_vxc) { vrhoa = (*vxc_wrk)(0, i); vrhob = (*vxc_wrk)(1, i); }
+            if (gga || mgga_t || mgga_l) {
+              sigmaaa = sigma(0, i); sigmaab = sigma(1, i); sigmabb = sigma(2, i);
+              if (have_vsigma) {
+                vsigmaaa = (*vsigma_wrk)(0, i);
+                vsigmaab = (*vsigma_wrk)(1, i);
+                vsigmabb = (*vsigma_wrk)(2, i);
+              }
+            }
+            if (mgga_l) {
+              lapla = lapl(0, i); laplb = lapl(1, i);
+              if (have_vlapl) { vlapla = (*vlapl_wrk)(0, i); vlaplb = (*vlapl_wrk)(1, i); }
+            }
+            if (mgga_t) {
+              taua = tau(0, i); taub = tau(1, i);
+              if (have_vtau) { vtaua = (*vtau_wrk)(0, i); vtaub = (*vtau_wrk)(1, i); }
+            }
+          } else {
+            rhoa = 0.5 * rho(0, i); rhob = 0.5 * rho(0, i);
+            if (have_vxc) { vrhoa = (*vxc_wrk)(0, i); vrhob = (*vxc_wrk)(0, i); }
+            if (gga || mgga_t || mgga_l) {
+              sigmaaa = 0.25 * sigma(0, i); sigmaab = 0.25 * sigma(0, i); sigmabb = 0.25 * sigma(0, i);
+              if (have_vsigma) {
+                vsigmaaa = (*vsigma_wrk)(0, i);
+                vsigmaab = (*vsigma_wrk)(0, i);
+                vsigmabb = (*vsigma_wrk)(0, i);
+              }
+            }
+            if (mgga_l) {
+              lapla = 0.5 * lapl(0, i); laplb = 0.5 * lapl(0, i);
+              if (have_vlapl) { vlapla = (*vlapl_wrk)(0, i); vlaplb = (*vlapl_wrk)(0, i); }
+            }
+            if (mgga_t) {
+              taua = 0.5 * tau(0, i); taub = 0.5 * tau(0, i);
+              if (have_vtau) { vtaua = (*vtau_wrk)(0, i); vtaub = (*vtau_wrk)(0, i); }
+            }
+          }
+          if (std::isnan(e)   || std::isnan(vrhoa)    || std::isnan(vrhob)
+               || std::isnan(vsigmaaa) || std::isnan(vsigmaab) || std::isnan(vsigmabb)
+               || std::isnan(vlapla)   || std::isnan(vlaplb)
+               || std::isnan(vtaua)    || std::isnan(vtaub)) {
+            printf("NaN encountered for functional id = %i with input\n", func_id);
+            printf("input: %e %e %e % e %e %e %e % e % e\n",
+                    rhoa, rhob, sigmaaa, sigmaab, sigmabb, lapla, laplb, taua, taub);
+            printf("output: % e % e % e % e % e % e % e % e % e % e\n",
+                    e, vrhoa, vrhob, vsigmaaa, vsigmaab, vsigmabb, vlapla, vlaplb, vtaua, vtaub);
+          }
+        }
+      }
+    } // namespace
+
     void DFTGridWorkerBase::check_grad_tau_lapl(int x_func, int c_func) {
       do_grad = false;
       if (x_func > 0) do_grad = do_grad || gradient_needed(x_func);
@@ -176,59 +257,13 @@ namespace helfem {
         }
       }
 
-      // NaN-guard diagnostic (originally sadatom-only; unified here
-      // so atomic and diatomic get the same warning). Prints only;
-      // never modifies state.
-      for (size_t i = 0; i < N; ++i) {
-        const double e = have_exc ? exc_wrk(i) : 0.0;
-        double rhoa = 0.0, rhob = 0.0;
-        double sigmaaa = 0.0, sigmaab = 0.0, sigmabb = 0.0;
-        double lapla = 0.0, laplb = 0.0, taua = 0.0, taub = 0.0;
-        double vrhoa = 0.0, vrhob = 0.0;
-        double vsigmaaa = 0.0, vsigmaab = 0.0, vsigmabb = 0.0;
-        double vlapla = 0.0, vlaplb = 0.0, vtaua = 0.0, vtaub = 0.0;
-        if (polarized) {
-          rhoa = rho(0, i); rhob = rho(1, i);
-          vrhoa = vxc_wrk(0, i); vrhob = vxc_wrk(1, i);
-          if (gga || mgga_t || mgga_l) {
-            sigmaaa = sigma(0, i); sigmaab = sigma(1, i); sigmabb = sigma(2, i);
-            vsigmaaa = vsigma_wrk(0, i); vsigmaab = vsigma_wrk(1, i); vsigmabb = vsigma_wrk(2, i);
-          }
-          if (mgga_l) {
-            lapla = lapl(0, i); laplb = lapl(1, i);
-            vlapla = vlapl_wrk(0, i); vlaplb = vlapl_wrk(1, i);
-          }
-          if (mgga_t) {
-            taua = tau(0, i); taub = tau(1, i);
-            vtaua = vtau_wrk(0, i); vtaub = vtau_wrk(1, i);
-          }
-        } else {
-          rhoa = 0.5 * rho(0, i); rhob = 0.5 * rho(0, i);
-          vrhoa = vxc_wrk(0, i);  vrhob = vxc_wrk(0, i);
-          if (gga || mgga_t || mgga_l) {
-            sigmaaa = 0.25 * sigma(0, i); sigmaab = 0.25 * sigma(0, i); sigmabb = 0.25 * sigma(0, i);
-            vsigmaaa = vsigma_wrk(0, i); vsigmaab = vsigma_wrk(0, i); vsigmabb = vsigma_wrk(0, i);
-          }
-          if (mgga_l) {
-            lapla = 0.5 * lapl(0, i); laplb = 0.5 * lapl(0, i);
-            vlapla = vlapl_wrk(0, i); vlaplb = vlapl_wrk(0, i);
-          }
-          if (mgga_t) {
-            taua = 0.5 * tau(0, i); taub = 0.5 * tau(0, i);
-            vtaua = vtau_wrk(0, i); vtaub = vtau_wrk(0, i);
-          }
-        }
-        if (std::isnan(e)   || std::isnan(vrhoa)    || std::isnan(vrhob)
-             || std::isnan(vsigmaaa) || std::isnan(vsigmaab) || std::isnan(vsigmabb)
-             || std::isnan(vlapla)   || std::isnan(vlaplb)
-             || std::isnan(vtaua)    || std::isnan(vtaub)) {
-          printf("NaN encountered for functional id = %i with input\n", func_id);
-          printf("input: %e %e %e % e %e %e %e % e % e\n",
-                  rhoa, rhob, sigmaaa, sigmaab, sigmabb, lapla, laplb, taua, taub);
-          printf("output: % e % e % e % e % e % e % e % e % e % e\n",
-                  e, vrhoa, vrhob, vsigmaaa, vsigmaab, vsigmabb, vlapla, vlaplb, vtaua, vtaub);
-        }
-      }
+      warn_xc_nans(func_id, N, polarized, gga, mgga_t, mgga_l,
+                   rho, sigma, lapl, tau,
+                   have_exc ? &exc_wrk : nullptr,
+                   pot ? &vxc_wrk : nullptr,
+                   (pot && (gga || mgga_t || mgga_l)) ? &vsigma_wrk : nullptr,
+                   (pot && mgga_l) ? &vlapl_wrk : nullptr,
+                   (pot && mgga_t) ? &vtau_wrk : nullptr);
 
       if (have_exc)
         exc += exc_wrk;
@@ -240,11 +275,15 @@ namespace helfem {
       }
     }
 
-    void DFTGridWorkerBase::compute_fxc(int func_id, const helfem::Vector & p,
-                                        double thr) {
+    void DFTGridWorkerBase::compute_vxc_fxc(int func_id, const helfem::Vector & p,
+                                            double thr) {
       const Functional & fc = functional(func_id, p, thr);
       xc_func_type & func = *fc.func;
       const bool gga = fc.gga, mgga_t = fc.mgga_t, mgga_l = fc.mgga_l;
+
+      do_gga    = do_gga    || gga || mgga_t || mgga_l;
+      do_mgga_t = do_mgga_t || mgga_t;
+      do_mgga_l = do_mgga_l || mgga_l;
 
       const size_t N = (size_t) wtot.size();
 
@@ -264,44 +303,94 @@ namespace helfem {
       const Eigen::Index n2 = polarized ? 3 : 1;
       const Eigen::Index n4 = polarized ? 4 : 1;
       const Eigen::Index n6 = polarized ? 6 : 1;
-      helfem::Matrix wrk = helfem::Matrix::Zero(n2, N);
-      helfem::Matrix rs = helfem::Matrix::Zero(n6, N);
-      helfem::Matrix s2 = helfem::Matrix::Zero(n6, N);
-      helfem::Matrix rt = helfem::Matrix::Zero(n4, N);
-      helfem::Matrix st = helfem::Matrix::Zero(n6, N);
-      helfem::Matrix t2 = helfem::Matrix::Zero(n2, N);
-      helfem::Matrix & tau = (mgga_t && needs_current())
-        ? current_tau(thr) : this->tau;
+
+      helfem::Matrix v2r2 = helfem::Matrix::Zero(n2, N);
       if (mgga_t || mgga_l) {
-        helfem::Matrix rl(n4, N), sl(n6, N), l2(n2, N), lt(n4, N);
-        // libxc dereferences lapl / tau only when the functional asks for
-        // them, exactly as compute_xc above relies on.
-        double *laplp = mgga_l ? lapl.data() : NULL;
-        double *taup = mgga_t ? tau.data() : NULL;
-        double *l2p = mgga_l ? l2.data() : NULL;
-        double *ltp = mgga_l ? lt.data() : NULL;
-        double *rlp = mgga_l ? rl.data() : NULL;
-        double *slp = mgga_l ? sl.data() : NULL;
-        double *t2p = mgga_t ? t2.data() : NULL;
-        double *rtp = mgga_t ? rt.data() : NULL;
-        double *stp = mgga_t ? st.data() : NULL;
-        xc_mgga_fxc(&func, N, rho.data(), sigma.data(), laplp, taup, wrk.data(),
-                    rs.data(), rlp, rtp, s2.data(), slp, stp, l2p, ltp, t2p);
+        helfem::Matrix & tau = (mgga_t && needs_current())
+          ? current_tau(thr) : this->tau;
+        helfem::Matrix vxc_wrk    = helfem::Matrix::Zero(vxc.rows(), vxc.cols());
+        helfem::Matrix vsigma_wrk = helfem::Matrix::Zero(vsigma.rows(), vsigma.cols());
+        helfem::Matrix vlapl_wrk  = mgga_l ? helfem::Matrix::Zero(vlapl.rows(), vlapl.cols()) : helfem::Matrix();
+        helfem::Matrix vtau_wrk   = mgga_t ? helfem::Matrix::Zero(vtau.rows(), vtau.cols())   : helfem::Matrix();
+        helfem::Matrix rs = helfem::Matrix::Zero(n6, N);
+        helfem::Matrix s2 = helfem::Matrix::Zero(n6, N);
+        helfem::Matrix rt = mgga_t ? helfem::Matrix::Zero(n4, N) : helfem::Matrix();
+        helfem::Matrix st = mgga_t ? helfem::Matrix::Zero(n6, N) : helfem::Matrix();
+        helfem::Matrix t2 = mgga_t ? helfem::Matrix::Zero(n2, N) : helfem::Matrix();
+        helfem::Matrix rl = mgga_l ? helfem::Matrix::Zero(n4, N) : helfem::Matrix();
+        helfem::Matrix sl = mgga_l ? helfem::Matrix::Zero(n6, N) : helfem::Matrix();
+        helfem::Matrix l2 = mgga_l ? helfem::Matrix::Zero(n2, N) : helfem::Matrix();
+        helfem::Matrix lt = mgga_l ? helfem::Matrix::Zero(n4, N) : helfem::Matrix();
+
+        double *laplp  = mgga_l ? lapl.data()      : NULL;
+        double *taup   = mgga_t ? tau.data()       : NULL;
+        double *vlaplp = mgga_l ? vlapl_wrk.data() : NULL;
+        double *vtaup  = mgga_t ? vtau_wrk.data()  : NULL;
+        double *rlp    = mgga_l ? rl.data()        : NULL;
+        double *slp    = mgga_l ? sl.data()        : NULL;
+        double *l2p    = mgga_l ? l2.data()        : NULL;
+        double *ltp    = mgga_l ? lt.data()        : NULL;
+        double *rtp    = mgga_t ? rt.data()        : NULL;
+        double *stp    = mgga_t ? st.data()        : NULL;
+        double *t2p    = mgga_t ? t2.data()        : NULL;
+
+        xc_mgga_vxc_fxc(&func, N, rho.data(), sigma.data(), laplp, taup,
+                        vxc_wrk.data(), vsigma_wrk.data(), vlaplp, vtaup,
+                        v2r2.data(), rs.data(), rlp, rtp,
+                        s2.data(), slp, stp, l2p, ltp, t2p);
+
+        warn_xc_nans(func_id, N, polarized, gga, mgga_t, mgga_l,
+                     rho, sigma, lapl, tau, nullptr,
+                     &vxc_wrk, &vsigma_wrk,
+                     mgga_l ? &vlapl_wrk : nullptr,
+                     mgga_t ? &vtau_wrk : nullptr);
+
+        vxc += vxc_wrk;
+        vsigma += vsigma_wrk;
+        if (mgga_l) vlapl += vlapl_wrk;
+        if (mgga_t) {
+          vtau += vtau_wrk;
+          if (needs_current()) vtau0 += vtau_wrk;
+        }
+        v2rho2 += v2r2;
+        if (do_grad) {
+          v2rhosigma += rs;
+          v2sigma2   += s2;
+        }
+        if (do_tau && mgga_t) {
+          v2rhotau += rt;
+          v2tau2   += t2;
+          if (do_grad) v2sigmatau += st;
+        }
       } else if (gga) {
-        xc_gga_fxc(&func, N, rho.data(), sigma.data(), wrk.data(), rs.data(),
-                   s2.data());
+        helfem::Matrix vxc_wrk    = helfem::Matrix::Zero(vxc.rows(), vxc.cols());
+        helfem::Matrix vsigma_wrk = helfem::Matrix::Zero(vsigma.rows(), vsigma.cols());
+        helfem::Matrix rs = helfem::Matrix::Zero(n6, N);
+        helfem::Matrix s2 = helfem::Matrix::Zero(n6, N);
+
+        xc_gga_vxc_fxc(&func, N, rho.data(), sigma.data(),
+                       vxc_wrk.data(), vsigma_wrk.data(),
+                       v2r2.data(), rs.data(), s2.data());
+
+        warn_xc_nans(func_id, N, polarized, gga, mgga_t, mgga_l,
+                     rho, sigma, lapl, tau, nullptr,
+                     &vxc_wrk, &vsigma_wrk, nullptr, nullptr);
+
+        vxc += vxc_wrk;
+        vsigma += vsigma_wrk;
+        v2rho2 += v2r2;
+        if (do_grad) {
+          v2rhosigma += rs;
+          v2sigma2   += s2;
+        }
       } else {
-        xc_lda_fxc(&func, N, rho.data(), wrk.data());
-      }
-      v2rho2 += wrk;
-      if (do_grad && (gga || mgga_t || mgga_l)) {
-        v2rhosigma += rs;
-        v2sigma2   += s2;
-      }
-      if (do_tau && mgga_t) {
-        v2rhotau += rt;
-        v2tau2   += t2;
-        if (do_grad) v2sigmatau += st;
+        helfem::Matrix vxc_wrk = helfem::Matrix::Zero(vxc.rows(), vxc.cols());
+        xc_lda_vxc_fxc(&func, N, rho.data(), vxc_wrk.data(), v2r2.data());
+        warn_xc_nans(func_id, N, polarized, gga, mgga_t, mgga_l,
+                     rho, sigma, lapl, tau, nullptr,
+                     &vxc_wrk, nullptr, nullptr, nullptr);
+        vxc += vxc_wrk;
+        v2rho2 += v2r2;
       }
     }
 

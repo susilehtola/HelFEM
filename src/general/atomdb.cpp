@@ -386,8 +386,7 @@ namespace helfem {
           double vs[3] = {0.0, 0.0, 0.0}, v2r2[3] = {0.0, 0.0, 0.0};
           double v2rs[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
           double v2s2[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-          xc_gga_vxc(&f, 1, rho, sigma, v, vs);
-          xc_gga_fxc(&f, 1, rho, sigma, v2r2, v2rs, v2s2);
+          xc_gga_vxc_fxc(&f, 1, rho, sigma, v, vs, v2r2, v2rs, v2s2);
           do_gga = true;
           for (int i = 0; i < 3; i++) vsigma[i] += vs[i];
           for (int i = 0; i < 6; i++) { v2rhosigma[i] += v2rs[i]; v2sigma2[i] += v2s2[i]; }

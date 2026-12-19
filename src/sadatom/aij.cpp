@@ -30,8 +30,13 @@
 #include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <cfloat>
+#include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 using namespace helfem;
 
@@ -370,48 +375,16 @@ int main(int argc, char **argv) {
 
   // Form DFT grid
   auto grid = helfem::sadatom::dftgrid::DFTGrid(&basis);
-  // Compute two-electron integrals
-  basis.compute_tei();
-
-  // Jellium Hamiltonian
-  OpenOrbitalOptimizer::FockMatrix<OOO_Real> H_jellium(lmax+1);
-  for(int l=0;l<=lmax;l++) {
-    // Uniform potential is cancelled out by the jellium density
-    H_jellium[l] = Sinvh.transpose() * (T + l*(l+1)*Tl) * Sinvh;
-  }
-
-  // Compute the jellium eigenvalues
-  std::vector<helfem::Matrix> Cjellium(lmax+1);
-  std::vector<helfem::Vector> Ejellium(lmax+1);
-  std::vector<std::tuple<double,int,int>> jellium_energies;
-  for(int l=0;l<=lmax;l++) {
-    Eigen::SelfAdjointEigenSolver<helfem::Matrix> es(H_jellium[l]);
-    Ejellium[l] = es.eigenvalues();
-    // Convert to non-orthogonal basis
-    Cjellium[l] = Sinvh*es.eigenvectors();
-
-    if(verbosity >= 1)
-      printf("l = %i eigenvalues\n",l);
-    if(verbosity >= 1)
-      helfem::io::print_matrix("", helfem::Matrix(Ejellium[l].transpose()));
-
-    for(Eigen::Index io=0;io<Ejellium[l].size();io++)
-      jellium_energies.push_back(std::make_tuple(Ejellium[l](io),l,(int) io));
-  }
-  std::sort(jellium_energies.begin(), jellium_energies.end(), [](std::tuple<double,int,int> const & t1, std::tuple<double,int,int> const & t2) {
-    return std::get<0>(t1) < std::get<0>(t2);
-  });
+  // aij has no exact exchange: only the L=0 Coulomb multipole is ever used.
+  basis.compute_tei(0);
 
   const Eigen::Index Nrad = Sinvh.rows();
   const double angfac = 4.0*M_PI;
-
-  // Divide each slice of a cube by a scalar (helfem::Cube has no
-  // whole-object arithmetic)
-  auto divided_cube = [](const helfem::Cube & C, double f) {
-    helfem::Cube out(C.size());
-    for (size_t l = 0; l < C.size(); ++l) out[l] = C[l] / f;
-    return out;
-  };
+  const bool have_xc = (x_func > 0 || c_func > 0);
+  const bool need_tau = (x_func > 0 && tau_needed(x_func)) || (c_func > 0 && tau_needed(c_func));
+  const helfem::Matrix Hcore_base = T + Vnuc + Vunif;
+  const helfem::Matrix Hcore_base_orth = Sinvh.transpose() * Hcore_base * Sinvh;
+  const helfem::Matrix Tl_orth = Sinvh.transpose() * Tl * Sinvh;
 
   // Fock builder
   // Per-component wall clock for the Fock build, plus the time spent
@@ -419,176 +392,429 @@ int main(int argc, char **argv) {
   // them is ever handed to the solver.
   helfem::scf_driver::FockTimer ftimer;
 
-  // Energy and per-block Fock matrices in the FEM basis, given the
-  // per-block FEM densities. This is the whole energy expression, lifted
-  // out of the OpenOrbitalOptimizer builders below so that the
-  // second-order optimizer -- which works from densities rather than from
-  // orbitals and occupations -- shares it instead of restating it.
-  //
-  // Blocks are l = 0..lmax for the restricted case, and alpha l = 0..lmax
-  // followed by beta l = 0..lmax for the unrestricted one, matching the
-  // block layout OpenOrbitalOptimizer is given.
-  auto fock_fem = [&](const helfem::Cube & P, helfem::Cube & F, bool report) -> double {
+  // Core radial Fock evaluation: given per-block FEM densities P, computes
+  // total energy and the l-independent Fock base (Fbase_a, and Fbase_b if
+  // unrestricted) plus optional l(l+1) tau-mGGA terms (Fl_a, Fl_b).
+  // All state is local so batched Fock evaluations can run concurrently.
+  auto fock_radial_core = [&](const helfem::Cube & P,
+                              helfem::Matrix & Fbase_a, helfem::Matrix & Fbase_b,
+                              helfem::Matrix & Fl_a, helfem::Matrix & Fl_b,
+                              bool report, std::string * log_out,
+                              helfem::scf_driver::FockTimer::Components * tc_out) -> double {
     const bool unrestricted = ((int) P.size() == 2*lmax+2);
     if(!unrestricted && (int) P.size() != lmax+1)
       throw std::logic_error("Density has an unexpected number of blocks.\n");
 
-    ftimer.enter();
+    Timer tbuild, tcomp;
     helfem::scf_driver::FockTimer::Components tc;
-    Timer tcomp;
 
-    // Kinetic energy and total radial density
-    double Ekin=0.0;
-    helfem::Matrix Prad = helfem::Matrix::Zero(Nrad, Nrad);
-    for(size_t b=0;b<P.size();b++) {
-      const int l = (int)(b % (lmax+1));
-      Prad += P[b];
-      Ekin += (P[b]*T).trace() + l*(l+1)*(P[b]*Tl).trace();
+    // Sum per-block densities into radial totals: Prad (and Pa/Pb, Pal/Pbl)
+    helfem::Matrix Pa = helfem::Matrix::Zero(Nrad, Nrad);
+    helfem::Matrix Pb;
+    helfem::Matrix Pal = helfem::Matrix::Zero(Nrad, Nrad);
+    helfem::Matrix Pbl;
+    if(unrestricted) {
+      Pb = helfem::Matrix::Zero(Nrad, Nrad);
+      Pbl = helfem::Matrix::Zero(Nrad, Nrad);
     }
+    const size_t nblk_spin = (size_t)(lmax + 1);
+    for(size_t l = 0; l < nblk_spin; l++) {
+      if(P[l].size() > 0) {
+        Pa += P[l];
+        if(l > 0) Pal += ((double)(l*(l+1))) * P[l];
+      }
+      if(unrestricted && P[nblk_spin + l].size() > 0) {
+        Pb += P[nblk_spin + l];
+        if(l > 0) Pbl += ((double)(l*(l+1))) * P[nblk_spin + l];
+      }
+    }
+    const helfem::Matrix Prad = unrestricted ? helfem::Matrix(Pa + Pb) : Pa;
+    const helfem::Matrix Pl_tot = unrestricted ? helfem::Matrix(Pal + Pbl) : Pal;
+    const double Ekin = Prad.cwiseProduct(T.transpose()).sum()
+                      + Pl_tot.cwiseProduct(Tl.transpose()).sum();
     tc.density += tcomp.get();
 
-    double Enuc=(Prad*Vnuc).trace();
-    double Eunif=(Prad*Vunif).trace();
+    const double Enuc = Prad.cwiseProduct(Vnuc.transpose()).sum();
+    const double Eunif = Prad.cwiseProduct(Vunif.transpose()).sum();
 
     // Coulomb matrix
     tcomp.set();
-    helfem::Matrix J(basis.coulomb(Prad/angfac));
+    const helfem::Matrix J(basis.coulomb(Prad / angfac));
     tc.coulomb += tcomp.get();
 
-    double Exc=0.0;
-    helfem::Cube XCa, XCb;
+    double Exc = 0.0;
     double nelnum = 0.0;
-    if(x_func > 0 || c_func > 0) {
+    helfem::Matrix XCa0, XCb0, XCal, XCbl;
+    if(have_xc) {
       tcomp.set();
       if(unrestricted) {
-        helfem::Cube Pa(P.begin(), P.begin()+lmax+1);
-        helfem::Cube Pb(P.begin()+lmax+1, P.end());
-        grid.eval_Fxc(x_func, x_pars, c_func, c_pars, divided_cube(Pa,angfac), divided_cube(Pb,angfac), XCa, XCb, Exc, nelnum, true, dftthr);
-        for(size_t l=0;l<XCb.size();l++) XCb[l]/=angfac;
+        const helfem::Matrix Pa_s = Pa / angfac, Pb_s = Pb / angfac;
+        helfem::Matrix Pal_s, Pbl_s;
+        if(need_tau) { Pal_s = Pal / angfac; Pbl_s = Pbl / angfac; }
+        grid.eval_Fxc_rad(x_func, x_pars, c_func, c_pars,
+                          Pa_s, Pb_s,
+                          need_tau ? &Pal_s : nullptr,
+                          need_tau ? &Pbl_s : nullptr,
+                          XCa0, XCb0,
+                          need_tau ? &XCal : nullptr,
+                          need_tau ? &XCbl : nullptr,
+                          Exc, nelnum, true, dftthr);
+        XCa0 /= angfac;
+        XCb0 /= angfac;
+        if(need_tau) { XCal /= angfac; XCbl /= angfac; }
       } else {
-        grid.eval_Fxc(x_func, x_pars, c_func, c_pars, divided_cube(P,angfac), XCa, Exc, nelnum, dftthr);
+        const helfem::Matrix P_s = Prad / angfac;
+        helfem::Matrix Pl_s;
+        if(need_tau) Pl_s = Pal / angfac;
+        grid.eval_Fxc_rad(x_func, x_pars, c_func, c_pars,
+                          P_s, need_tau ? &Pl_s : nullptr,
+                          XCa0, need_tau ? &XCal : nullptr,
+                          Exc, nelnum, dftthr);
+        XCa0 /= angfac;
+        if(need_tau) XCal /= angfac;
       }
-      for(size_t l=0;l<XCa.size();l++) XCa[l]/=angfac;
       tc.xc += tcomp.get();
-      if(report && verbosity >= 5) {
-        printf("DFT energy %.10e\n",Exc);
-        printf("Error in integrated number of electrons % e\n",nelnum-(Z-Q+njellium));
+    }
+
+    const double Ecoul = 0.5 * Prad.cwiseProduct(J.transpose()).sum();
+    const double Etot = Ekin + Enuc + Enucfield + Eunif + Erep + Ecoul + Exc;
+
+    if(report && verbosity >= 1) {
+      std::ostringstream oss;
+      if(have_xc && verbosity >= 5) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "DFT energy %.10e\nError in integrated number of electrons % e\n",
+                      Exc, nelnum - (Z - Q + njellium));
+        oss << buf;
+      }
+      char buf[512];
+      std::snprintf(buf, sizeof(buf),
+                    "kinetic energy         % .10f\n"
+                    "nuclear attraction     % .10f\n"
+                    "nucleus-field term     % .10f\n"
+                    "background repulsion   % .10f\n"
+                    "background attraction  % .10f\n"
+                    "Coulomb repulsion      % .10f\n"
+                    "exchange-correlation   % .10f\n"
+                    "total energy           % .10f\n",
+                    Ekin, Enuc, Enucfield, Erep, Eunif, Ecoul, Exc, Etot);
+      oss << buf;
+      if(log_out) {
+        *log_out = oss.str();
+      } else {
+        fputs(oss.str().c_str(), stdout);
         fflush(stdout);
       }
     }
 
-    double Ecoul = 0.5*(Prad*J).trace();
-    double Etot = Ekin + Enuc + Enucfield + Eunif + Erep + Ecoul + Exc;
-
-    if(report && verbosity >= 1) {
-      printf("kinetic energy         % .10f\n",Ekin);
-      printf("nuclear attraction     % .10f\n",Enuc);
-      printf("nucleus-field term     % .10f\n",Enucfield);
-      printf("background repulsion   % .10f\n",Erep);
-      printf("background attraction  % .10f\n",Eunif);
-      printf("Coulomb repulsion      % .10f\n",Ecoul);
-      printf("exchange-correlation   % .10f\n",Exc);
-      printf("total energy           % .10f\n",Etot);
+    Fbase_a = Hcore_base + J;
+    if(have_xc) Fbase_a += XCa0;
+    if(unrestricted) {
+      Fbase_b = Hcore_base + J;
+      if(have_xc) Fbase_b += XCb0;
+    }
+    if(need_tau && have_xc) {
+      Fl_a = XCal;
+      if(unrestricted) Fl_b = XCbl;
     }
 
-    F.assign(P.size(), helfem::Matrix());
-    for(size_t b=0;b<P.size();b++) {
-      const int l = (int)(b % (lmax+1));
-      F[b] = T + l*(l+1)*Tl + Vnuc + Vunif + J;
-      if(x_func>0 || c_func>0)
-        F[b] += (unrestricted && b > (size_t) lmax) ? XCb[l] : XCa[l];
-    }
+    tc.total = tbuild.get();
+    if(tc_out) *tc_out = tc;
+    return Etot;
+  };
 
+  // Full per-block FEM Fock build for the second-order optimizer.
+  auto fock_fem = [&](const helfem::Cube & P, helfem::Cube & F, bool report) -> double {
+    const bool unrestricted = ((int) P.size() == 2*lmax+2);
+    ftimer.enter();
+    helfem::scf_driver::FockTimer::Components tc;
+    helfem::Matrix Fbase_a, Fbase_b, Fl_a, Fl_b;
+    const double Etot = fock_radial_core(P, Fbase_a, Fbase_b, Fl_a, Fl_b, report, nullptr, &tc);
+    const size_t nblk_spin = (size_t)(lmax + 1);
+    F.resize(P.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(P.size() > 4)
+#endif
+    for(size_t b = 0; b < P.size(); b++) {
+      const size_t l = b % nblk_spin;
+      const bool is_beta = unrestricted && b >= nblk_spin;
+      F[b] = is_beta ? Fbase_b : Fbase_a;
+      if(l > 0) {
+        const double ll = (double)(l * (l + 1));
+        F[b] += ll * Tl;
+        if(need_tau && have_xc)
+          F[b] += ll * (is_beta ? Fl_b : Fl_a);
+      }
+    }
     tc.total = ftimer.build_elapsed();
     ftimer.add_build(tc);
-    if(report && verbosity >= 5) ftimer.print_build(x_func > 0 || c_func > 0, false);
+    if(report && verbosity >= 5) ftimer.print_build(have_xc, false);
     ftimer.leave();
     return Etot;
   };
 
   // Linear response of those Fock matrices to a batch of density
-  // perturbations. The Coulomb half is linear, so its response is exact
-  // and costs one more Coulomb build; the XC half is the density-density
-  // kernel block, exact for an LDA and a deliberate approximation beyond
-  // it (see DFTGridWorkerBase::compute_fxc). The batch is passed through
-  // to the grid, which shares the basis values, the reference density and
-  // the kernel evaluation across all of the perturbations.
+  // perturbations. For LDA and GGA (!need_tau), the response is identical
+  // across all l-blocks of a spin channel, so we return 1 matrix per
+  // perturbation (restricted) or 2 (unrestricted), which trscf::Optimizer
+  // consumes directly without copying 30 identical blocks.
   auto response_fem = [&](const helfem::Cube & P, const std::vector<helfem::Cube> & dP, std::vector<helfem::Cube> & dF) {
     const bool unrestricted = ((int) P.size() == 2*lmax+2);
+    const size_t nblk_spin = (size_t)(lmax + 1);
     const size_t nt = dP.size();
     dF.assign(nt, helfem::Cube());
+    if(nt == 0) return;
 
-    std::vector<helfem::Cube> dXCa, dXCb;
-    if(x_func > 0 || c_func > 0) {
-      if(unrestricted) {
-        helfem::Cube Pa(P.begin(), P.begin()+lmax+1);
-        helfem::Cube Pb(P.begin()+lmax+1, P.end());
-        std::vector<helfem::Cube> dPa(nt), dPb(nt);
-        for(size_t it=0;it<nt;it++) {
-          dPa[it] = divided_cube(helfem::Cube(dP[it].begin(), dP[it].begin()+lmax+1), angfac);
-          dPb[it] = divided_cube(helfem::Cube(dP[it].begin()+lmax+1, dP[it].end()), angfac);
-        }
-        grid.eval_Fxc_response(x_func, x_pars, c_func, c_pars, divided_cube(Pa,angfac), divided_cube(Pb,angfac), dPa, dPb, dXCa, dXCb, dftthr);
-        for(size_t it=0;it<nt;it++)
-          for(size_t l=0;l<dXCb[it].size();l++) dXCb[it][l]/=angfac;
-      } else {
-        std::vector<helfem::Cube> dPs(nt);
-        for(size_t it=0;it<nt;it++) dPs[it] = divided_cube(dP[it], angfac);
-        grid.eval_Fxc_response(x_func, x_pars, c_func, c_pars, divided_cube(P,angfac), dPs, dXCa, dftthr);
+    // Sum reference and perturbation densities into radial matrices
+    helfem::Matrix Pa = helfem::Matrix::Zero(Nrad, Nrad), Pb, Pal, Pbl;
+    if(unrestricted) Pb = helfem::Matrix::Zero(Nrad, Nrad);
+    if(need_tau) {
+      Pal = helfem::Matrix::Zero(Nrad, Nrad);
+      if(unrestricted) Pbl = helfem::Matrix::Zero(Nrad, Nrad);
+    }
+    for(size_t l = 0; l < nblk_spin; l++) {
+      if(P[l].size() > 0) {
+        Pa += P[l];
+        if(need_tau && l > 0) Pal += ((double)(l*(l+1))) * P[l];
       }
-      for(size_t it=0;it<nt;it++)
-        for(size_t l=0;l<dXCa[it].size();l++) dXCa[it][l]/=angfac;
+      if(unrestricted && P[nblk_spin + l].size() > 0) {
+        Pb += P[nblk_spin + l];
+        if(need_tau && l > 0) Pbl += ((double)(l*(l+1))) * P[nblk_spin + l];
+      }
     }
 
-    for(size_t it=0;it<nt;it++) {
-      helfem::Matrix dPrad = helfem::Matrix::Zero(Nrad, Nrad);
-      for(size_t b=0;b<dP[it].size();b++)
-        dPrad += dP[it][b];
-      const helfem::Matrix dJ(basis.coulomb(dPrad/angfac));
+    std::vector<helfem::Matrix> dPa(nt), dPb, dPal, dPbl, dPrad(nt);
+    if(unrestricted) dPb.resize(nt);
+    if(need_tau) {
+      dPal.resize(nt);
+      if(unrestricted) dPbl.resize(nt);
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nt > 1)
+#endif
+    for(size_t it = 0; it < nt; it++) {
+      dPa[it] = helfem::Matrix::Zero(Nrad, Nrad);
+      if(unrestricted) dPb[it] = helfem::Matrix::Zero(Nrad, Nrad);
+      if(need_tau) {
+        dPal[it] = helfem::Matrix::Zero(Nrad, Nrad);
+        if(unrestricted) dPbl[it] = helfem::Matrix::Zero(Nrad, Nrad);
+      }
+      for(size_t l = 0; l < nblk_spin; l++) {
+        if(dP[it][l].size() > 0) {
+          dPa[it] += dP[it][l];
+          if(need_tau && l > 0) dPal[it] += ((double)(l*(l+1))) * dP[it][l];
+        }
+        if(unrestricted && dP[it][nblk_spin + l].size() > 0) {
+          dPb[it] += dP[it][nblk_spin + l];
+          if(need_tau && l > 0) dPbl[it] += ((double)(l*(l+1))) * dP[it][nblk_spin + l];
+        }
+      }
+      dPrad[it] = unrestricted ? helfem::Matrix(dPa[it] + dPb[it]) : dPa[it];
+    }
 
-      dF[it].assign(P.size(), helfem::Matrix());
-      for(size_t b=0;b<P.size();b++) {
-        const int l = (int)(b % (lmax+1));
-        dF[it][b] = dJ;
-        if(x_func>0 || c_func>0)
-          dF[it][b] += (unrestricted && b > (size_t) lmax) ? dXCb[it][l] : dXCa[it][l];
+    // XC response (radial-only: 1 matrix per spin per perturbation, +1 if tau)
+    std::vector<helfem::Matrix> dXCa0, dXCb0, dXCal, dXCbl;
+    if(have_xc) {
+      const double inv_ang = 1.0 / angfac;
+      if(unrestricted) {
+        const helfem::Matrix Pa_s = Pa * inv_ang, Pb_s = Pb * inv_ang;
+        helfem::Matrix Pal_s, Pbl_s;
+        if(need_tau) { Pal_s = Pal * inv_ang; Pbl_s = Pbl * inv_ang; }
+        std::vector<helfem::Matrix> dPa_s(nt), dPb_s(nt), dPal_s, dPbl_s;
+        if(need_tau) { dPal_s.resize(nt); dPbl_s.resize(nt); }
+        for(size_t it = 0; it < nt; it++) {
+          dPa_s[it] = dPa[it] * inv_ang;
+          dPb_s[it] = dPb[it] * inv_ang;
+          if(need_tau) { dPal_s[it] = dPal[it] * inv_ang; dPbl_s[it] = dPbl[it] * inv_ang; }
+        }
+        grid.eval_Fxc_response_rad(x_func, x_pars, c_func, c_pars,
+                                   Pa_s, Pb_s,
+                                   need_tau ? &Pal_s : nullptr,
+                                   need_tau ? &Pbl_s : nullptr,
+                                   dPa_s, dPb_s,
+                                   need_tau ? &dPal_s : nullptr,
+                                   need_tau ? &dPbl_s : nullptr,
+                                   dXCa0, dXCb0,
+                                   need_tau ? &dXCal : nullptr,
+                                   need_tau ? &dXCbl : nullptr, dftthr);
+        for(size_t it = 0; it < nt; it++) {
+          dXCa0[it] *= inv_ang;
+          dXCb0[it] *= inv_ang;
+          if(need_tau) { dXCal[it] *= inv_ang; dXCbl[it] *= inv_ang; }
+        }
+      } else {
+        const helfem::Matrix P_s = Pa * inv_ang;
+        helfem::Matrix Pl_s;
+        if(need_tau) Pl_s = Pal * inv_ang;
+        std::vector<helfem::Matrix> dP_s(nt), dPl_s;
+        if(need_tau) dPl_s.resize(nt);
+        for(size_t it = 0; it < nt; it++) {
+          dP_s[it] = dPa[it] * inv_ang;
+          if(need_tau) dPl_s[it] = dPal[it] * inv_ang;
+        }
+        grid.eval_Fxc_response_rad(x_func, x_pars, c_func, c_pars,
+                                   P_s, need_tau ? &Pl_s : nullptr,
+                                   dP_s, need_tau ? &dPl_s : nullptr,
+                                   dXCa0, need_tau ? &dXCal : nullptr, dftthr);
+        for(size_t it = 0; it < nt; it++) {
+          dXCa0[it] *= inv_ang;
+          if(need_tau) dXCal[it] *= inv_ang;
+        }
+      }
+    }
+
+    // Coulomb response + assembly (parallel over perturbations when nt > 1)
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) if(nt > 1)
+#endif
+    for(size_t it = 0; it < nt; it++) {
+      const helfem::Matrix dJ(basis.coulomb(dPrad[it] / angfac));
+      if(!need_tau) {
+        // l-independent response: 1 matrix (restricted) or 2 (unrestricted)
+        dF[it].resize(unrestricted ? 2 : 1);
+        dF[it][0] = have_xc ? helfem::Matrix(dJ + dXCa0[it]) : dJ;
+        if(unrestricted)
+          dF[it][1] = have_xc ? helfem::Matrix(dJ + dXCb0[it]) : dJ;
+      } else {
+        dF[it].resize(P.size());
+        const helfem::Matrix dFa0 = have_xc ? helfem::Matrix(dJ + dXCa0[it]) : dJ;
+        const helfem::Matrix dFb0 = (unrestricted && have_xc) ? helfem::Matrix(dJ + dXCb0[it]) : dJ;
+        for(size_t b = 0; b < P.size(); b++) {
+          const size_t l = b % nblk_spin;
+          const bool is_beta = unrestricted && b >= nblk_spin;
+          dF[it][b] = is_beta ? dFb0 : dFa0;
+          if(have_xc && l > 0)
+            dF[it][b] += ((double)(l * (l + 1))) * (is_beta ? dXCbl[it] : dXCal[it]);
+        }
       }
     }
   };
 
-  // Build the per-block FEM densities of an OpenOrbitalOptimizer solution
+  // Build the per-block FEM densities of an OpenOrbitalOptimizer solution.
+  // Slices only columns with nonzero occupation (O(Nrad^2 * nocc) instead of
+  // O(Nrad^3)) and parallelizes across l-blocks when called serially.
   auto blocked_density = [&](const OpenOrbitalOptimizer::DensityMatrix<OOO_Real, OOO_Real> & dm) {
     const auto & orbitals = dm.first;
     const auto & occupations = dm.second;
-    helfem::Cube P(orbitals.size(), helfem::Matrix::Zero(Nrad, Nrad));
-    for(size_t b=0;b<orbitals.size();b++) {
-      if(occupations[b].cwiseAbs().maxCoeff()==0.0)
+    const size_t nb = orbitals.size();
+    helfem::Cube P(nb);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) if(nb > 1)
+#endif
+    for(size_t b = 0; b < nb; b++) {
+      const auto & occ = occupations[b];
+      if(occ.size() == 0 || occ.cwiseAbs().maxCoeff() == 0.0) {
+        P[b] = helfem::Matrix::Zero(Nrad, Nrad);
         continue;
-      // Same radial basis for all l!
-      const helfem::Matrix C = Sinvh*orbitals[b];
-      P[b] = C*occupations[b].asDiagonal()*C.transpose();
+      }
+      // Collect nonzero-occupation orbitals
+      std::vector<Eigen::Index> nz;
+      nz.reserve((size_t)occ.size());
+      for(Eigen::Index i = 0; i < occ.size(); i++)
+        if(occ(i) != 0.0) nz.push_back(i);
+      const Eigen::Index nocc = (Eigen::Index)nz.size();
+      if(nocc == 0) {
+        P[b] = helfem::Matrix::Zero(Nrad, Nrad);
+        continue;
+      }
+      if(nocc * 2 < occ.size()) {
+        helfem::Matrix Uocc(orbitals[b].rows(), nocc);
+        helfem::Vector focc(nocc);
+        for(Eigen::Index i = 0; i < nocc; i++) {
+          Uocc.col(i) = orbitals[b].col(nz[(size_t)i]);
+          focc(i) = occ(nz[(size_t)i]);
+        }
+        const helfem::Matrix Cocc = Sinvh * Uocc;
+        P[b].noalias() = Cocc * focc.asDiagonal() * Cocc.transpose();
+      } else {
+        const helfem::Matrix C = Sinvh * orbitals[b];
+        P[b].noalias() = C * occ.asDiagonal() * C.transpose();
+      }
     }
     return P;
   };
 
-  // Fock builder
-  OpenOrbitalOptimizer::FockBuilder<OOO_Real, OOO_Real> restricted_builder = [&](const OpenOrbitalOptimizer::DensityMatrix<OOO_Real, OOO_Real> & dm) {
-    helfem::Cube F;
-    const double Etot = fock_fem(blocked_density(dm), F, true);
-    OpenOrbitalOptimizer::FockMatrix<OOO_Real> fock(lmax+1);
-    for(int l=0;l<=lmax;l++)
-      fock[l] = Sinvh.transpose() * F[l] * Sinvh;
-    return std::make_pair(Etot,fock);
+  // Transform radial Fock base into orthonormal basis ONCE per spin channel
+  // (2 GEMMs instead of 2*(lmax+1) GEMMs) and assemble all l-blocks using
+  // the precomputed Tl_orth. Thread-safe for batched Fock builds.
+  auto build_orth_fock = [&](const OpenOrbitalOptimizer::DensityMatrix<OOO_Real, OOO_Real> & dm,
+                             bool unrestricted, bool report,
+                             std::string * log_out,
+                             helfem::scf_driver::FockTimer::Components * tc_out) {
+    helfem::Matrix Fbase_a, Fbase_b, Fl_a, Fl_b;
+    const double Etot = fock_radial_core(blocked_density(dm), Fbase_a, Fbase_b,
+                                         Fl_a, Fl_b, report, log_out, tc_out);
+    const helfem::Matrix Fbase_a_orth = Sinvh.transpose() * Fbase_a * Sinvh;
+    helfem::Matrix Fbase_b_orth, Fl_a_orth, Fl_b_orth;
+    if(unrestricted)
+      Fbase_b_orth = Sinvh.transpose() * Fbase_b * Sinvh;
+    if(need_tau && have_xc) {
+      Fl_a_orth = Sinvh.transpose() * Fl_a * Sinvh;
+      if(unrestricted) Fl_b_orth = Sinvh.transpose() * Fl_b * Sinvh;
+    }
+    const size_t nblk_spin = (size_t)(lmax + 1);
+    const size_t nb = unrestricted ? (2 * nblk_spin) : nblk_spin;
+    OpenOrbitalOptimizer::FockMatrix<OOO_Real> fock(nb);
+    for(size_t b = 0; b < nb; b++) {
+      const size_t l = b % nblk_spin;
+      const bool is_beta = unrestricted && b >= nblk_spin;
+      fock[b] = is_beta ? Fbase_b_orth : Fbase_a_orth;
+      if(l > 0) {
+        const double ll = (double)(l * (l + 1));
+        fock[b] += ll * Tl_orth;
+        if(need_tau && have_xc)
+          fock[b] += ll * (is_beta ? Fl_b_orth : Fl_a_orth);
+      }
+    }
+    return std::make_pair(Etot, fock);
   };
 
-  // Fock builder
+  // Fock builders for OpenOrbitalOptimizer (single and batched)
+  OpenOrbitalOptimizer::FockBuilder<OOO_Real, OOO_Real> restricted_builder = [&](const OpenOrbitalOptimizer::DensityMatrix<OOO_Real, OOO_Real> & dm) {
+    ftimer.enter();
+    helfem::scf_driver::FockTimer::Components tc;
+    auto ret = build_orth_fock(dm, false, true, nullptr, &tc);
+    tc.total = ftimer.build_elapsed();
+    ftimer.add_build(tc);
+    if(verbosity >= 5) ftimer.print_build(have_xc, false);
+    ftimer.leave();
+    return ret;
+  };
+
   OpenOrbitalOptimizer::FockBuilder<OOO_Real, OOO_Real> unrestricted_builder = [&](const OpenOrbitalOptimizer::DensityMatrix<OOO_Real, OOO_Real> & dm) {
-    helfem::Cube F;
-    const double Etot = fock_fem(blocked_density(dm), F, true);
-    OpenOrbitalOptimizer::FockMatrix<OOO_Real> fock(2*lmax+2);
-    for(int b=0;b<2*lmax+2;b++)
-      fock[b] = Sinvh.transpose() * F[b] * Sinvh;
-    return std::make_pair(Etot,fock);
+    ftimer.enter();
+    helfem::scf_driver::FockTimer::Components tc;
+    auto ret = build_orth_fock(dm, true, true, nullptr, &tc);
+    tc.total = ftimer.build_elapsed();
+    ftimer.add_build(tc);
+    if(verbosity >= 5) ftimer.print_build(have_xc, false);
+    ftimer.leave();
+    return ret;
+  };
+
+  auto make_batched_builder = [&](bool unrestricted) -> OpenOrbitalOptimizer::BatchedFockBuilder<OOO_Real, OOO_Real> {
+    return [&, unrestricted](const std::vector<OpenOrbitalOptimizer::DensityMatrix<OOO_Real, OOO_Real>> & dms) {
+      ftimer.enter();
+      const size_t n = dms.size();
+      std::vector<OpenOrbitalOptimizer::FockBuilderReturn<OOO_Real, OOO_Real>> out(n);
+      std::vector<std::string> lines(n);
+      std::vector<helfem::scf_driver::FockTimer::Components> comps(n);
+      if(have_xc)
+        grid.prime_quadrature_cache(x_func, c_func);
+      // Run densities serially so OpenMP parallelism stays inside each build
+      // (blocked_density and eval_Fxc_rad) with zero nested-region overhead
+      // and bit-for-bit identical summation order to single-density builds.
+      for(size_t i = 0; i < n; ++i)
+        out[i] = build_orth_fock(dms[i], unrestricted, true, &lines[i], &comps[i]);
+      for(const auto & c : comps) ftimer.add_build(c);
+      for(const auto & line : lines)
+        if(line.size()) fputs(line.c_str(), stdout);
+      if(verbosity >= 5) ftimer.print_build(have_xc, false);
+      fflush(stdout);
+      ftimer.leave();
+      return out;
+    };
   };
 
   // The same two builders, in the form the second-order optimizer wants:
@@ -882,7 +1108,7 @@ int main(int argc, char **argv) {
     // Core guess
     OpenOrbitalOptimizer::FockMatrix<OOO_Real> coreH(lmax+1);
     for(int l=0;l<=lmax;l++)
-      coreH[l] = Sinvh.transpose() * (T + l*(l+1)*Tl + Vnuc + Vunif) * Sinvh;
+      coreH[l] = (l > 0) ? helfem::Matrix(Hcore_base_orth + (double)(l*(l+1))*Tl_orth) : Hcore_base_orth;
     if(loadfock != "") {
       helfem::Cube fock = load_fock(loadfock);
       if((int) fock.size() == lmax+1 or (int) fock.size() == 2*lmax+2) {
@@ -894,6 +1120,7 @@ int main(int argc, char **argv) {
     }
 
     OpenOrbitalOptimizer::SCFSolver<OOO_Real, OOO_Real> scfsolver(number_of_blocks_per_particle_type, maximum_occupation, number_of_particles, restricted_builder, block_descriptions);
+    scfsolver.set_batched_fock_builder(make_batched_builder(false));
     scfsolver.set("verbosity", verbosity);
     // The first-order phase only has to find the occupation pattern -- which
     // shells are fractionally occupied -- and get close enough for a local
@@ -963,7 +1190,7 @@ int main(int argc, char **argv) {
     // Core guess
     OpenOrbitalOptimizer::FockMatrix<OOO_Real> coreH(2*lmax+2);
     for(int l=0;l<=lmax;l++) {
-      coreH[l] = Sinvh.transpose() * (T + l*(l+1)*Tl + Vnuc + Vunif) * Sinvh;
+      coreH[l] = (l > 0) ? helfem::Matrix(Hcore_base_orth + (double)(l*(l+1))*Tl_orth) : Hcore_base_orth;
       coreH[l+lmax+1] = coreH[l];
     }
     if(loadfock != "") {
@@ -982,6 +1209,7 @@ int main(int argc, char **argv) {
     }
 
     OpenOrbitalOptimizer::SCFSolver<OOO_Real, OOO_Real> scfsolver(number_of_blocks_per_particle_type, maximum_occupation, number_of_particles, unrestricted_builder, block_descriptions);
+    scfsolver.set_batched_fock_builder(make_batched_builder(true));
     scfsolver.set("verbosity", verbosity);
     scfsolver.set("maximum_iterations", secondorder ? std::min(maxiter, preiter) : maxiter);
     scfsolver.set("convergence_threshold", convthr);

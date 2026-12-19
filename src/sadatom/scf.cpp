@@ -120,7 +120,8 @@ namespace helfem {
         // compute val / k, not val * (1/k)).
         auto divided_cube = [](const helfem::Cube & C, double f) {
           helfem::Cube out(C.size());
-          for (size_t l = 0; l < C.size(); ++l) out[l] = C[l] / f;
+          for (size_t l = 0; l < C.size(); ++l)
+            if (C[l].size() > 0) out[l] = C[l] / f;
           return out;
         };
 
@@ -348,7 +349,7 @@ namespace helfem {
           for (size_t it = 0; it < nt; ++it) {
             helfem::Matrix dPrad = helfem::Matrix::Zero(Nrad, Nrad);
             for (size_t b = 0; b < dP[it].size(); ++b)
-              dPrad += dP[it][b];
+              if (dP[it][b].size() > 0) dPrad += dP[it][b];
             const helfem::Matrix dJ = basis.coulomb(dPrad / angfac);
 
             // Exchange is linear in the density, so its response is the
@@ -356,9 +357,10 @@ namespace helfem {
             helfem::Cube dKa, dKb;
             if (have_exx) {
               auto exchange_response = [&](const helfem::Cube & dPs, bool spin_averaged) {
-                helfem::Cube ang(dPs.size());
+                helfem::Cube ang(dPs.size(), helfem::Matrix::Zero(Nrad, Nrad));
                 for (size_t l = 0; l < dPs.size(); ++l)
-                  ang[l] = dPs[l] / (spin_averaged ? 2.0 * (2 * l + 1) : (2 * l + 1));
+                  if (dPs[l].size() > 0)
+                    ang[l] = dPs[l] / (spin_averaged ? 2.0 * (2 * l + 1) : (2 * l + 1));
                 helfem::Cube dK(dPs.size(), helfem::Matrix::Zero(Nrad, Nrad));
                 if (kfrac != 0.0) {
                   const helfem::Cube Kx = basis.exchange(ang);

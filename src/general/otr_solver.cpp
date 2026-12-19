@@ -224,9 +224,9 @@ namespace helfem {
       // A callback failure is reported through the library, which unwinds
       // and returns an error code; the real message is the one we recorded.
       if (!h.failure.empty())
-        throw std::runtime_error("OpenTrustRegion aborted: " + h.failure + "\n");
+        throw Error((int)error, "OpenTrustRegion aborted: " + h.failure + "\n");
       if (error != 0)
-        throw std::runtime_error(describe_error((int)error) + "\n");
+        throw Error((int)error, describe_error((int)error) + "\n");
 
       Report r;
       r.macro_iterations = (int)h.state.macro_iteration;
