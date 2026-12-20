@@ -175,6 +175,28 @@ namespace helfem {
       return funcs.back();
     }
 
+    void DFTGridWorkerBase::validate_functionals(int x_func, const helfem::Vector & x_pars,
+                                                 int c_func, const helfem::Vector & c_pars,
+                                                 bool polarized_in, double thr,
+                                                 bool response, bool allow_laplacian) {
+      polarized = polarized_in;
+      check_grad_tau_lapl(x_func, c_func);
+      if (!allow_laplacian && do_lapl)
+        throw std::logic_error("Laplacian not implemented.\n");
+      auto check_one = [&](int func_id, const helfem::Vector & pars) {
+        if (func_id <= 0) return;
+        const Functional & fc = functional(func_id, pars, thr);
+        if (response && !(fc.func->info->flags & XC_FLAGS_HAVE_FXC)) {
+          std::ostringstream oss;
+          oss << "Functional " << func_id << " does not implement its second "
+              << "derivatives, so no response kernel can be formed.\n";
+          throw std::logic_error(oss.str());
+        }
+      };
+      check_one(x_func, x_pars);
+      check_one(c_func, c_pars);
+    }
+
     void DFTGridWorkerBase::compute_xc(int func_id, const helfem::Vector & p, double thr, bool pot) {
       const Functional & fc = functional(func_id, p, thr);
       xc_func_type & func = *fc.func;

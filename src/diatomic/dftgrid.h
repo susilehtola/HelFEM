@@ -33,7 +33,18 @@ namespace helfem {
         const helfem::diatomic::basis::TwoDBasis *basp;
 
         /// Angular grid
-        helfem::Vector cth, phi, wang;
+        helfem::Vector cth, phi, wang, sth;
+        /// Precomputed conjugated angular factors on the (cth, phi) grid:
+        /// shape (Nang_shells x npts). Built once in the constructor so
+        /// compute_bf never recomputes spherical harmonics.
+        helfem::Matrix sph_re, sph_im;
+        helfem::Matrix dsph_th_re, dsph_th_im;
+        helfem::Matrix dsph_phi_re, dsph_phi_im;
+        /// One-element cache of radial FEM functions and first derivatives.
+        size_t cached_iel = (size_t) -1;
+        bool cache_valid = false;
+        bool cached_do_grad = false;
+        helfem::Matrix rad_f, rad_df;
 
         /// Scale factors
         helfem::Vector scale_r, scale_theta, scale_phi;
@@ -44,25 +55,10 @@ namespace helfem {
 
         /// List of basis functions in element
         std::vector<Eigen::Index> bf_ind;
-        /// Values of important functions in grid points, Nbf * Ngrid
-        Eigen::MatrixXcd bf;
-        /// Radial gradient
-        Eigen::MatrixXcd bf_rho;
-        /// Theta gradient
-        Eigen::MatrixXcd bf_theta;
-        /// Phi gradient
-        Eigen::MatrixXcd bf_phi;
-        /// Values of laplacians in grid points, (3*Nbf) * Ngrid
-        Eigen::MatrixXcd bf_lapl;
 
-        /// Density helper matrices: P_{uv} chi_v, and P_{uv} nabla(chi_v)
-        Eigen::MatrixXcd Pv, Pv_rho, Pv_theta, Pv_phi;
-
-        /// Real and imaginary parts of the basis values above, split once
-        /// per grid point in compute_bf. See the atomic worker for the
-        /// algebra: the density matrix is real, so every density and Fock
-        /// contraction reduces to real products and the complex forms are
-        /// pure overhead.
+        /// Real and imaginary parts of the conjugated basis values on the grid,
+        /// built directly in compute_bf from precomputed angular factors and
+        /// cached radial element polynomials.
         helfem::Matrix bf_re, bf_im;
         helfem::Matrix bf_rho_re, bf_rho_im;
         helfem::Matrix bf_theta_re, bf_theta_im;
@@ -72,9 +68,6 @@ namespace helfem {
         helfem::Matrix PvA, PvB, PvA_rho, PvB_rho, PvA_theta, PvB_theta, PvA_phi, PvB_phi;
         helfem::Matrix PavA, PavB, PavA_rho, PavB_rho, PavA_theta, PavB_theta, PavA_phi, PavB_phi;
         helfem::Matrix PbvA, PbvB, PbvA_rho, PbvB_rho, PbvA_theta, PbvB_theta, PbvA_phi, PbvB_phi;
-        /// Same for spin-polarized
-        Eigen::MatrixXcd Pav, Pav_rho, Pav_theta, Pav_phi;
-        Eigen::MatrixXcd Pbv, Pbv_rho, Pbv_theta, Pbv_phi;
 
         /// Gradient of electron density
         helfem::Matrix grho;
@@ -192,6 +185,11 @@ namespace helfem {
         int lang, mang;
         /// Current-corrected tau~ for meta-GGAs?
         bool current = false;
+        /// Persistent per-thread workers (reuses precomputed angular tables,
+        /// radial element cache, scratch buffers and libxc handles across calls).
+        std::vector<DFTGridWorker> workers_;
+        /// Ensure workers_ has at least nthread initialized workers.
+        void ensure_workers(int nthread);
 
       public:
         /// Dummy constructor

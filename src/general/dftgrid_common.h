@@ -197,6 +197,16 @@ namespace helfem {
       /// Explicit override of the do_grad / do_tau / do_lapl flags
       void set_grad_tau_lapl(bool grad, bool tau, bool lapl);
 
+      /// Validate exchange and correlation functionals before entering an
+      /// OpenMP parallel region: checks unknown ids, external parameter
+      /// counts, unsupported laplacians, and (when response is true)
+      /// XC_FLAGS_HAVE_FXC so errors throw on the calling thread instead of
+      /// calling std::terminate inside a parallel region.
+      void validate_functionals(int x_func, const helfem::Vector & x_pars,
+                                int c_func, const helfem::Vector & c_pars,
+                                bool polarized_in, double thr,
+                                bool response, bool allow_laplacian = true);
+
       /// Which orders of the basis functions the current functional
       /// actually needs. Lets a caller prime a basis-value cache for the
       /// right orders before entering the parallel grid loop, instead of
@@ -284,6 +294,24 @@ namespace helfem {
                                   const helfem::Matrix & dtau,
                                   const helfem::Matrix & djp = helfem::Matrix());
     };
+
+    /// Validate functionals outside an OpenMP parallel region, reusing the
+    /// worker pool's cached libxc handles when not nested.
+    template<typename Worker>
+    inline void validate_grid_functionals(std::vector<Worker> & workers, bool nested,
+                                          int x_func, const helfem::Vector & x_pars,
+                                          int c_func, const helfem::Vector & c_pars,
+                                          bool polarized, double thr,
+                                          bool response, bool allow_laplacian = true) {
+      if (!nested && !workers.empty()) {
+        workers[0].validate_functionals(x_func, x_pars, c_func, c_pars,
+                                        polarized, thr, response, allow_laplacian);
+      } else {
+        DFTGridWorkerBase validator;
+        validator.validate_functionals(x_func, x_pars, c_func, c_pars,
+                                       polarized, thr, response, allow_laplacian);
+      }
+    }
 
     /// Worst deviation of an analytic field from its central
     /// difference, normalised by the LARGEST value the channel takes

@@ -18,7 +18,9 @@
 #include <helfem/chebyshev.h>
 #include "../general/spherical_harmonics.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <exception>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -124,8 +126,11 @@ namespace helfem {
         // The FEM polynomials depend only on the element, so evaluate them
         // once per element instead of once per (radial point, angular point,
         // m block) -- see the note in the header.
-        if (!cache_valid || iel != cached_iel) {
+        if (!cache_valid || iel != cached_iel ||
+            (need_df && !cached_need_df) || (do_lapl && !cached_do_lapl)) {
           rad_f = basp->rad_bf(iel);
+          cached_need_df = need_df;
+          cached_do_lapl = do_lapl;
           if (need_df) {
             rad_df = basp->rad_df(iel);
             if (do_lapl)
@@ -214,17 +219,43 @@ namespace helfem {
         return out;
       }
 
+      /// Gather the (idx, idx) sub-block and report whether any entry is nonzero.
+      static bool gather_block_nz(const helfem::Matrix & P, const std::vector<Eigen::Index> & idx,
+                                  helfem::Matrix & out) {
+        const Eigen::Index n = (Eigen::Index) idx.size();
+        out.resize(n, n);
+        bool nz = false;
+        for (Eigen::Index i = 0; i < n; i++)
+          for (Eigen::Index j = 0; j < n; j++) {
+            const double v = P(idx[i], idx[j]);
+            out(i, j) = v;
+            if (v != 0.0) nz = true;
+          }
+        return nz;
+      }
+
+      /// Return P0 directly if it is already in the dummy basis; otherwise
+      /// expand into tmp and return a reference to tmp.
+      static const helfem::Matrix & ensure_expanded(const helfem::diatomic::basis::TwoDBasis * basp,
+                                                    const helfem::Matrix & P0,
+                                                    helfem::Matrix & tmp) {
+        if (P0.rows() == (Eigen::Index) basp->Ndummy() &&
+            P0.cols() == (Eigen::Index) basp->Ndummy())
+          return P0;
+        tmp = basp->expand_boundaries(P0);
+        return tmp;
+      }
+
       void PureMDFTGridWorker::update_density(const helfem::Matrix & P0) {
         if (!P0.size())
           throw std::runtime_error("Error - density matrix is empty!\n");
         polarized = false;
 
-        // bf_ind_m holds DUMMY basis indices (the boundary-condition-dropped
-        // functions are still counted there), so the density has to be
-        // expanded into the dummy basis before it can be gathered -- exactly
-        // as the general 3D worker does. Nbf() == Ndummy() only when every m
-        // block keeps all its radial functions, i.e. mmax == 0.
-        const helfem::Matrix P(basp->expand_boundaries(P0));
+        // bf_ind_m holds DUMMY basis indices. PureMDFTGrid expands once outside
+        // the (iel, irad) loop; if a direct caller passes an Nbf x Nbf matrix,
+        // expand it here as a fallback.
+        helfem::Matrix P_tmp;
+        const helfem::Matrix & P = ensure_expanded(basp, P0, P_tmp);
 
         const Eigen::Index nang = cth.size();
         const size_t nm = mlist.size();
@@ -363,15 +394,17 @@ namespace helfem {
       }
 
       helfem::Matrix PureMDFTGridWorker::eval_density(const helfem::Matrix & dP0) const {
-        const helfem::Matrix dP(basp->expand_boundaries(dP0));
+        helfem::Matrix dP_tmp;
+        const helfem::Matrix & dP = ensure_expanded(basp, dP0, dP_tmp);
         const Eigen::Index nang = cth.size();
         helfem::Matrix drho = helfem::Matrix::Zero(1, nang);
         // Every m block walked in its own right: see the header for why
         // the mirrored-partner sharing update_density does is not valid
         // for an arbitrary perturbation.
+        helfem::Matrix dPblk;
         for (size_t im = 0; im < mlist.size(); im++) {
           if (bf_ind_m[im].empty()) continue;
-          const helfem::Matrix dPblk = gather_block(dP, bf_ind_m[im]);
+          if (!gather_block_nz(dP, bf_ind_m[im], dPblk)) continue;
           const helfem::Matrix dPv = dPblk * bf_m[im];
           drho.row(0) += (dPv.array() * bf_m[im].array()).colwise().sum().matrix();
         }
@@ -379,16 +412,22 @@ namespace helfem {
       }
 
       helfem::Matrix PureMDFTGridWorker::eval_density(const helfem::Matrix & dPa0, const helfem::Matrix & dPb0) const {
-        const helfem::Matrix dPa(basp->expand_boundaries(dPa0));
-        const helfem::Matrix dPb(basp->expand_boundaries(dPb0));
+        helfem::Matrix dPa_tmp, dPb_tmp;
+        const helfem::Matrix & dPa = ensure_expanded(basp, dPa0, dPa_tmp);
+        const helfem::Matrix & dPb = ensure_expanded(basp, dPb0, dPb_tmp);
         const Eigen::Index nang = cth.size();
         helfem::Matrix drho = helfem::Matrix::Zero(2, nang);
+        helfem::Matrix dPablk, dPbblk;
         for (size_t im = 0; im < mlist.size(); im++) {
           if (bf_ind_m[im].empty()) continue;
-          const helfem::Matrix dPav = gather_block(dPa, bf_ind_m[im]) * bf_m[im];
-          const helfem::Matrix dPbv = gather_block(dPb, bf_ind_m[im]) * bf_m[im];
-          drho.row(0) += (dPav.array() * bf_m[im].array()).colwise().sum().matrix();
-          drho.row(1) += (dPbv.array() * bf_m[im].array()).colwise().sum().matrix();
+          if (gather_block_nz(dPa, bf_ind_m[im], dPablk)) {
+            const helfem::Matrix dPav = dPablk * bf_m[im];
+            drho.row(0) += (dPav.array() * bf_m[im].array()).colwise().sum().matrix();
+          }
+          if (gather_block_nz(dPb, bf_ind_m[im], dPbblk)) {
+            const helfem::Matrix dPbv = dPbblk * bf_m[im];
+            drho.row(1) += (dPbv.array() * bf_m[im].array()).colwise().sum().matrix();
+          }
         }
         return drho;
       }
@@ -407,7 +446,8 @@ namespace helfem {
         // derivation. Every m block is walked in its own right, exactly
         // as eval_density does: the +m / -m sharing update_density can
         // use rests on P(+m) == P(-m), which no perturbation guarantees.
-        const helfem::Matrix dP(basp->expand_boundaries(dP0));
+        helfem::Matrix dP_tmp;
+        const helfem::Matrix & dP = ensure_expanded(basp, dP0, dP_tmp);
         const Eigen::Index nang = cth.size();
         const size_t nm = mlist.size();
 
@@ -416,10 +456,11 @@ namespace helfem {
         else         dgrho = helfem::Matrix();
         helfem::Vector dkin = helfem::Vector::Zero(nang);
         std::vector<helfem::Vector> drhom(nm);
+        helfem::Matrix dPblk;
 
         for (size_t im = 0; im < nm; im++) {
           if (bf_ind_m[im].empty()) continue;
-          const helfem::Matrix dPblk = gather_block(dP, bf_ind_m[im]);
+          if (!gather_block_nz(dP, bf_ind_m[im], dPblk)) continue;
           const helfem::Matrix dPv = dPblk * bf_m[im];
           const helfem::Vector drho_m =
             (dPv.array() * bf_m[im].array()).colwise().sum().transpose();
@@ -472,8 +513,9 @@ namespace helfem {
                                                     helfem::Matrix & dgrho,
                                                     helfem::Matrix & dtau,
                                                     helfem::Matrix & djp) const {
-        const helfem::Matrix dPa(basp->expand_boundaries(dPa0));
-        const helfem::Matrix dPb(basp->expand_boundaries(dPb0));
+        helfem::Matrix dPa_tmp, dPb_tmp;
+        const helfem::Matrix & dPa = ensure_expanded(basp, dPa0, dPa_tmp);
+        const helfem::Matrix & dPb = ensure_expanded(basp, dPb0, dPb_tmp);
         const Eigen::Index nang = cth.size();
         const size_t nm = mlist.size();
 
@@ -484,44 +526,59 @@ namespace helfem {
         helfem::Vector dkina = helfem::Vector::Zero(nang);
         helfem::Vector dkinb = helfem::Vector::Zero(nang);
         std::vector<helfem::Vector> drhoam(nm), drhobm(nm);
+        helfem::Matrix dPablk, dPbblk;
 
         for (size_t im = 0; im < nm; im++) {
           if (bf_ind_m[im].empty()) continue;
-          const helfem::Matrix dPablk = gather_block(dPa, bf_ind_m[im]);
-          const helfem::Matrix dPbblk = gather_block(dPb, bf_ind_m[im]);
-          const helfem::Matrix dPav(dPablk * bf_m[im]);
-          const helfem::Matrix dPbv(dPbblk * bf_m[im]);
-          const helfem::Vector drhoa_m =
-            (dPav.array() * bf_m[im].array()).colwise().sum().transpose();
-          const helfem::Vector drhob_m =
-            (dPbv.array() * bf_m[im].array()).colwise().sum().transpose();
-          drho.row(0) += drhoa_m.transpose();
-          drho.row(1) += drhob_m.transpose();
-          drhoam[im] = drhoa_m;
-          drhobm[im] = drhob_m;
+          const bool nza = gather_block_nz(dPa, bf_ind_m[im], dPablk);
+          const bool nzb = gather_block_nz(dPb, bf_ind_m[im], dPbblk);
+          const double m2 = (double) (mlist[im] * mlist[im]);
 
-          if (do_grad) {
-            dgrho.row(0) += 2.0 * (dPav.array() * dr_m[im].array()).colwise().sum().matrix();
-            dgrho.row(1) += 2.0 * (dPav.array() * dth_m[im].array()).colwise().sum().matrix();
-            dgrho.row(2) += 2.0 * (dPbv.array() * dr_m[im].array()).colwise().sum().matrix();
-            dgrho.row(3) += 2.0 * (dPbv.array() * dth_m[im].array()).colwise().sum().matrix();
+          if (nza) {
+            const helfem::Matrix dPav(dPablk * bf_m[im]);
+            const helfem::Vector drhoa_m =
+              (dPav.array() * bf_m[im].array()).colwise().sum().transpose();
+            drho.row(0) += drhoa_m.transpose();
+            drhoam[im] = drhoa_m;
+
+            if (do_grad) {
+              dgrho.row(0) += 2.0 * (dPav.array() * dr_m[im].array()).colwise().sum().matrix();
+              dgrho.row(1) += 2.0 * (dPav.array() * dth_m[im].array()).colwise().sum().matrix();
+            }
+
+            if (do_tau) {
+              const helfem::Matrix dPav_dr(dPablk * dr_m[im]);
+              const helfem::Matrix dPav_dth(dPablk * dth_m[im]);
+              for (Eigen::Index ia = 0; ia < nang; ia++) {
+                const double kar = (dPav_dr.col(ia).array()  * dr_m[im].col(ia).array()).sum()  * inv_scale_r2(ia);
+                const double kat = (dPav_dth.col(ia).array() * dth_m[im].col(ia).array()).sum() * inv_scale_r2(ia);
+                const double kap = m2 * drhoa_m(ia) * inv_scale_phi2(ia);
+                dkina(ia) += kar + kat + kap;
+              }
+            }
           }
 
-          if (do_tau) {
-            const helfem::Matrix dPav_dr(dPablk * dr_m[im]);
-            const helfem::Matrix dPav_dth(dPablk * dth_m[im]);
-            const helfem::Matrix dPbv_dr(dPbblk * dr_m[im]);
-            const helfem::Matrix dPbv_dth(dPbblk * dth_m[im]);
-            const double m2 = (double) (mlist[im] * mlist[im]);
-            for (Eigen::Index ia = 0; ia < nang; ia++) {
-              const double kar = (dPav_dr.col(ia).array()  * dr_m[im].col(ia).array()).sum()  * inv_scale_r2(ia);
-              const double kat = (dPav_dth.col(ia).array() * dth_m[im].col(ia).array()).sum() * inv_scale_r2(ia);
-              const double kap = m2 * drhoa_m(ia) * inv_scale_phi2(ia);
-              const double kbr = (dPbv_dr.col(ia).array()  * dr_m[im].col(ia).array()).sum()  * inv_scale_r2(ia);
-              const double kbt = (dPbv_dth.col(ia).array() * dth_m[im].col(ia).array()).sum() * inv_scale_r2(ia);
-              const double kbp = m2 * drhob_m(ia) * inv_scale_phi2(ia);
-              dkina(ia) += kar + kat + kap;
-              dkinb(ia) += kbr + kbt + kbp;
+          if (nzb) {
+            const helfem::Matrix dPbv(dPbblk * bf_m[im]);
+            const helfem::Vector drhob_m =
+              (dPbv.array() * bf_m[im].array()).colwise().sum().transpose();
+            drho.row(1) += drhob_m.transpose();
+            drhobm[im] = drhob_m;
+
+            if (do_grad) {
+              dgrho.row(2) += 2.0 * (dPbv.array() * dr_m[im].array()).colwise().sum().matrix();
+              dgrho.row(3) += 2.0 * (dPbv.array() * dth_m[im].array()).colwise().sum().matrix();
+            }
+
+            if (do_tau) {
+              const helfem::Matrix dPbv_dr(dPbblk * dr_m[im]);
+              const helfem::Matrix dPbv_dth(dPbblk * dth_m[im]);
+              for (Eigen::Index ia = 0; ia < nang; ia++) {
+                const double kbr = (dPbv_dr.col(ia).array()  * dr_m[im].col(ia).array()).sum()  * inv_scale_r2(ia);
+                const double kbt = (dPbv_dth.col(ia).array() * dth_m[im].col(ia).array()).sum() * inv_scale_r2(ia);
+                const double kbp = m2 * drhob_m(ia) * inv_scale_phi2(ia);
+                dkinb(ia) += kbr + kbt + kbp;
+              }
             }
           }
         }
@@ -601,8 +658,9 @@ namespace helfem {
         polarized = true;
 
         // See the restricted overload: bf_ind_m indexes the dummy basis.
-        const helfem::Matrix Pa(basp->expand_boundaries(Pa0));
-        const helfem::Matrix Pb(basp->expand_boundaries(Pb0));
+        helfem::Matrix Pa_tmp, Pb_tmp;
+        const helfem::Matrix & Pa = ensure_expanded(basp, Pa0, Pa_tmp);
+        const helfem::Matrix & Pb = ensure_expanded(basp, Pb0, Pb_tmp);
 
         const Eigen::Index nang = cth.size();
         const size_t nm = mlist.size();
@@ -978,6 +1036,21 @@ namespace helfem {
         return 0;
 #endif
       }
+      static inline bool helfem_omp_in_parallel() {
+#ifdef _OPENMP
+        return omp_in_parallel() != 0;
+#else
+        return false;
+#endif
+      }
+
+      void PureMDFTGrid::ensure_workers(int nthread) {
+        if ((int) workers_.size() < nthread) {
+          workers_.reserve((size_t) nthread);
+          while ((int) workers_.size() < nthread)
+            workers_.emplace_back(basp, lang);
+        }
+      }
 
       /// The (element, radial point) pairs the grid loops over, flattened.
       ///
@@ -997,59 +1070,85 @@ namespace helfem {
       void PureMDFTGrid::eval_Fxc(int x_func, const helfem::Vector & x_pars, int c_func, const helfem::Vector & c_pars,
                                    const helfem::Matrix & P, helfem::Matrix & H_e,
                                    double & Exc, double & Nel, double & Ekin, double thr) {
+        const bool nested = helfem_omp_in_parallel();
+        const int nthread = nested ? 1 : helfem_omp_max_threads();
+        if (!nested) ensure_workers(nthread);
+        helfem::dftgrid_common::validate_grid_functionals(
+            workers_, nested, x_func, x_pars, c_func, c_pars,
+            /*polarized=*/false, thr, /*response=*/false, /*allow_laplacian=*/true);
         helfem::Matrix H = helfem::Matrix::Zero(basp->Ndummy(), basp->Ndummy());
         double exc = 0.0, ekin = 0.0, nel = 0.0;
         {
+          // Expand once outside the (iel, irad) loop rather than at every radial point.
+          const helfem::Matrix P_exp(basp->expand_boundaries(P));
           const std::vector<std::pair<size_t, size_t>> tasks = grid_tasks(basp);
           // Each thread accumulates into its own Fock matrix and its own
-          // energy sums. The scatter
-          // writes per-m blocks whose index sets two radial points share, so
-          // no partition of the tasks makes the writes disjoint, and an
-          // atomic per matrix element would cost more than the integrand.
-          //
-          // The partials are summed afterwards in thread order rather than
-          // folded in under a critical section: floating-point addition is
-          // not associative, so a critical section would make the Fock matrix
-          // depend on which thread happened to arrive first. The schedule is
-          // left static for the same reason: a dynamic one hands a different
-          // set of points to each thread on every run, which perturbs the
-          // partial sums even at a fixed thread count. Together these make a
-          // given thread count reproduce itself exactly.
-          const int nthread = helfem_omp_max_threads();
+          // energy sums. Partials are summed afterwards in thread order with a
+          // static schedule so a given thread count reproduces itself bit-for-bit.
           std::vector<helfem::Matrix> Hpart(nthread);
           std::vector<double> excp(nthread, 0.0), ekinp(nthread, 0.0), nelp(nthread, 0.0);
+          std::exception_ptr eptr = nullptr;
+          std::atomic<bool> failed(false);
 #ifdef _OPENMP
-#pragma omp parallel
+#pragma omp parallel if(!nested)
 #endif
           {
-            PureMDFTGridWorker grid(basp, lang);
-            grid.check_grad_tau_lapl(x_func, c_func);
-            grid.set_current(current);
-            const int tid = helfem_omp_thread_num();
-            helfem::Matrix & Hloc = Hpart[tid];
-            Hloc = helfem::Matrix::Zero(basp->Ndummy(), basp->Ndummy());
+            PureMDFTGridWorker local_fallback;
+            PureMDFTGridWorker * gridp = nullptr;
+            const int tid = nested ? 0 : helfem_omp_thread_num();
+            try {
+              if (nested || tid >= (int) workers_.size())
+                local_fallback = PureMDFTGridWorker(basp, lang);
+              gridp = (!nested && tid < (int) workers_.size()) ? &workers_[tid] : &local_fallback;
+              gridp->check_grad_tau_lapl(x_func, c_func);
+              gridp->set_current(current);
+              Hpart[tid] = helfem::Matrix::Zero(basp->Ndummy(), basp->Ndummy());
+            } catch (...) {
+#ifdef _OPENMP
+#pragma omp critical(helfem_xc_exception)
+#endif
+              {
+                if (!eptr) eptr = std::current_exception();
+                failed.store(true, std::memory_order_relaxed);
+              }
+            }
 
 #ifdef _OPENMP
-#pragma omp for
+#pragma omp for schedule(static)
 #endif
             for (long it = 0; it < (long) tasks.size(); it++) {
-              const size_t iel = tasks[it].first, irad = tasks[it].second;
-              grid.compute_bf(iel, irad);
-              grid.update_density(P);
-              nelp[tid]  += grid.compute_Nel();
-              ekinp[tid] += grid.compute_Ekin();
+              if (failed.load(std::memory_order_relaxed))
+                continue;
+              try {
+                PureMDFTGridWorker & grid = *gridp;
+                helfem::Matrix & Hloc = Hpart[tid];
+                const size_t iel = tasks[it].first, irad = tasks[it].second;
+                grid.compute_bf(iel, irad);
+                grid.update_density(P_exp);
+                nelp[tid]  += grid.compute_Nel();
+                ekinp[tid] += grid.compute_Ekin();
 
-              grid.init_xc();
-              if (x_func > 0) grid.compute_xc(x_func, x_pars, thr);
-              if (c_func > 0) grid.compute_xc(c_func, c_pars, thr);
+                grid.init_xc();
+                if (x_func > 0) grid.compute_xc(x_func, x_pars, thr);
+                if (c_func > 0) grid.compute_xc(c_func, c_pars, thr);
 
-              // the assembly contracts a general vector field; build it once
-              grid.build_vgrad();
-              grid.build_vcurrent();
-              excp[tid] += grid.eval_Exc();
-              grid.eval_Fxc(Hloc);
+                // the assembly contracts a general vector field; build it once
+                grid.build_vgrad();
+                grid.build_vcurrent();
+                excp[tid] += grid.eval_Exc();
+                grid.eval_Fxc(Hloc);
+              } catch (...) {
+#ifdef _OPENMP
+#pragma omp critical(helfem_xc_exception)
+#endif
+                {
+                  if (!eptr) eptr = std::current_exception();
+                  failed.store(true, std::memory_order_relaxed);
+                }
+              }
             }
           }
+          if (eptr) std::rethrow_exception(eptr);
           for (int t = 0; t < nthread; t++) {
             exc += excp[t]; ekin += ekinp[t]; nel += nelp[t];
           }
@@ -1064,51 +1163,89 @@ namespace helfem {
                                    const helfem::Matrix & Pa, const helfem::Matrix & Pb,
                                    helfem::Matrix & Ha_e, helfem::Matrix & Hb_e,
                                    double & Exc, double & Nel, double & Ekin, bool beta, double thr) {
+        const bool nested = helfem_omp_in_parallel();
+        const int nthread = nested ? 1 : helfem_omp_max_threads();
+        if (!nested) ensure_workers(nthread);
+        helfem::dftgrid_common::validate_grid_functionals(
+            workers_, nested, x_func, x_pars, c_func, c_pars,
+            /*polarized=*/true, thr, /*response=*/false, /*allow_laplacian=*/true);
         helfem::Matrix Ha = helfem::Matrix::Zero(basp->Ndummy(), basp->Ndummy());
         helfem::Matrix Hb = helfem::Matrix::Zero(basp->Ndummy(), basp->Ndummy());
         double exc = 0.0, ekin = 0.0, nel = 0.0;
         {
+          // Expand once outside the (iel, irad) loop rather than at every radial point.
+          const helfem::Matrix Pa_exp(basp->expand_boundaries(Pa));
+          const helfem::Matrix Pb_exp(basp->expand_boundaries(Pb));
           const std::vector<std::pair<size_t, size_t>> tasks = grid_tasks(basp);
           // See the restricted driver above for why each thread accumulates
           // its own Fock matrices and energy sums, and why they are summed
           // in thread order.
-          const int nthread = helfem_omp_max_threads();
           std::vector<helfem::Matrix> Hapart(nthread), Hbpart(nthread);
           std::vector<double> excp(nthread, 0.0), ekinp(nthread, 0.0), nelp(nthread, 0.0);
+          std::exception_ptr eptr = nullptr;
+          std::atomic<bool> failed(false);
 #ifdef _OPENMP
-#pragma omp parallel
+#pragma omp parallel if(!nested)
 #endif
           {
-            PureMDFTGridWorker grid(basp, lang);
-            grid.check_grad_tau_lapl(x_func, c_func);
-            grid.set_current(current);
-            const int tid = helfem_omp_thread_num();
-            helfem::Matrix & Haloc = Hapart[tid];
-            helfem::Matrix & Hbloc = Hbpart[tid];
-            Haloc = helfem::Matrix::Zero(basp->Ndummy(), basp->Ndummy());
-            Hbloc = helfem::Matrix::Zero(basp->Ndummy(), basp->Ndummy());
+            PureMDFTGridWorker local_fallback;
+            PureMDFTGridWorker * gridp = nullptr;
+            const int tid = nested ? 0 : helfem_omp_thread_num();
+            try {
+              if (nested || tid >= (int) workers_.size())
+                local_fallback = PureMDFTGridWorker(basp, lang);
+              gridp = (!nested && tid < (int) workers_.size()) ? &workers_[tid] : &local_fallback;
+              gridp->check_grad_tau_lapl(x_func, c_func);
+              gridp->set_current(current);
+              Hapart[tid] = helfem::Matrix::Zero(basp->Ndummy(), basp->Ndummy());
+              Hbpart[tid] = helfem::Matrix::Zero(basp->Ndummy(), basp->Ndummy());
+            } catch (...) {
+#ifdef _OPENMP
+#pragma omp critical(helfem_xc_exception)
+#endif
+              {
+                if (!eptr) eptr = std::current_exception();
+                failed.store(true, std::memory_order_relaxed);
+              }
+            }
 
 #ifdef _OPENMP
-#pragma omp for
+#pragma omp for schedule(static)
 #endif
             for (long it = 0; it < (long) tasks.size(); it++) {
-              const size_t iel = tasks[it].first, irad = tasks[it].second;
-              grid.compute_bf(iel, irad);
-              grid.update_density(Pa, Pb);
-              nelp[tid]  += grid.compute_Nel();
-              ekinp[tid] += grid.compute_Ekin();
+              if (failed.load(std::memory_order_relaxed))
+                continue;
+              try {
+                PureMDFTGridWorker & grid = *gridp;
+                helfem::Matrix & Haloc = Hapart[tid];
+                helfem::Matrix & Hbloc = Hbpart[tid];
+                const size_t iel = tasks[it].first, irad = tasks[it].second;
+                grid.compute_bf(iel, irad);
+                grid.update_density(Pa_exp, Pb_exp);
+                nelp[tid]  += grid.compute_Nel();
+                ekinp[tid] += grid.compute_Ekin();
 
-              grid.init_xc();
-              if (x_func > 0) grid.compute_xc(x_func, x_pars, thr);
-              if (c_func > 0) grid.compute_xc(c_func, c_pars, thr);
+                grid.init_xc();
+                if (x_func > 0) grid.compute_xc(x_func, x_pars, thr);
+                if (c_func > 0) grid.compute_xc(c_func, c_pars, thr);
 
-              // the assembly contracts a general vector field; build it once
-              grid.build_vgrad();
-              grid.build_vcurrent();
-              excp[tid] += grid.eval_Exc();
-              grid.eval_Fxc(Haloc, Hbloc, beta);
+                // the assembly contracts a general vector field; build it once
+                grid.build_vgrad();
+                grid.build_vcurrent();
+                excp[tid] += grid.eval_Exc();
+                grid.eval_Fxc(Haloc, Hbloc, beta);
+              } catch (...) {
+#ifdef _OPENMP
+#pragma omp critical(helfem_xc_exception)
+#endif
+                {
+                  if (!eptr) eptr = std::current_exception();
+                  failed.store(true, std::memory_order_relaxed);
+                }
+              }
             }
           }
+          if (eptr) std::rethrow_exception(eptr);
           for (int t = 0; t < nthread; t++) {
             exc += excp[t]; ekin += ekinp[t]; nel += nelp[t];
           }
@@ -1134,43 +1271,115 @@ namespace helfem {
                                             const helfem::Matrix & P,
                                             const std::vector<helfem::Matrix> & dP,
                                             std::vector<helfem::Matrix> & dH_e, double thr) {
+        const bool nested = helfem_omp_in_parallel();
+        helfem::dftgrid_common::validate_grid_functionals(
+            workers_, nested, x_func, x_pars, c_func, c_pars,
+            /*polarized=*/false, thr, /*response=*/true, /*allow_laplacian=*/true);
         dH_e.assign(dP.size(), helfem::Matrix());
         if (dP.empty())
           return;
-        std::vector<helfem::Matrix> dH(dP.size(), helfem::Matrix::Zero(basp->Ndummy(), basp->Ndummy()));
+        const size_t nt = dP.size();
+        const Eigen::Index ndum = (Eigen::Index) basp->Ndummy();
+        std::vector<helfem::Matrix> dH(nt, helfem::Matrix::Zero(ndum, ndum));
         {
-          PureMDFTGridWorker grid(basp, lang);
-          grid.check_grad_tau_lapl(x_func, c_func);
-          grid.set_current(current);
+          // Expand reference and perturbation densities once outside the grid loop.
+          const helfem::Matrix P_exp(basp->expand_boundaries(P));
+          std::vector<helfem::Matrix> dP_exp(nt);
+          for (size_t ip = 0; ip < nt; ip++)
+            dP_exp[ip] = basp->expand_boundaries(dP[ip]);
 
-          for (size_t iel = 0; iel < basp->rad_Nel(); iel++) {
-            for (size_t irad = 0; irad < (size_t) basp->r(iel).size(); irad++) {
-              grid.compute_bf(iel, irad);
-              grid.update_density(P);
-              // init_xc allocates the potential buffers the response is
-              // written into, and resets the do_gga / do_mgga flags the
-              // assembly reads; compute_vxc_fxc evaluates both first and
-              // second derivatives in one libxc call.
-              grid.init_xc();
-              grid.init_fxc();
-              if (x_func > 0) grid.compute_vxc_fxc(x_func, x_pars, thr);
-              if (c_func > 0) grid.compute_vxc_fxc(c_func, c_pars, thr);
-              for (size_t ip = 0; ip < dP.size(); ip++) {
-                helfem::Matrix drho, dgrho, dtau, djp;
-                grid.eval_response_fields(dP[ip], drho, dgrho, dtau, djp);
-                if (getenv("HELFEM_CHECK_DFIELDS")) {
-                  // The perturbed fields are linear in the perturbation,
-                  // so they must equal a central difference of the
-                  // reference ones. This isolates eval_response_fields
-                  // from the kernel and the assembly.
-                  grid.check_response_fields(P, dP[ip], drho, dgrho, dtau, djp);
-                  grid.update_density(P);
+          const std::vector<std::pair<size_t, size_t>> tasks = grid_tasks(basp);
+          const bool check_dfields = (getenv("HELFEM_CHECK_DFIELDS") != nullptr);
+          const int nthread = nested ? 1 : helfem_omp_max_threads();
+          if (!nested) ensure_workers(nthread);
+          std::vector<std::vector<helfem::Matrix>> dHpart(nthread);
+          std::exception_ptr eptr = nullptr;
+          std::atomic<bool> failed(false);
+
+#ifdef _OPENMP
+#pragma omp parallel if(!nested)
+#endif
+          {
+            PureMDFTGridWorker local_fallback;
+            PureMDFTGridWorker * gridp = nullptr;
+            const int tid = nested ? 0 : helfem_omp_thread_num();
+            try {
+              if (nested || tid >= (int) workers_.size())
+                local_fallback = PureMDFTGridWorker(basp, lang);
+              gridp = (!nested && tid < (int) workers_.size()) ? &workers_[tid] : &local_fallback;
+              gridp->check_grad_tau_lapl(x_func, c_func);
+              gridp->set_current(current);
+              dHpart[tid].assign(nt, helfem::Matrix::Zero(ndum, ndum));
+            } catch (...) {
+#ifdef _OPENMP
+#pragma omp critical(helfem_xc_exception)
+#endif
+              {
+                if (!eptr) eptr = std::current_exception();
+                failed.store(true, std::memory_order_relaxed);
+              }
+            }
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (long it = 0; it < (long) tasks.size(); it++) {
+              if (failed.load(std::memory_order_relaxed))
+                continue;
+              try {
+                PureMDFTGridWorker & grid = *gridp;
+                const size_t iel = tasks[it].first, irad = tasks[it].second;
+                grid.compute_bf(iel, irad);
+                grid.update_density(P_exp);
+                // init_xc allocates the potential buffers the response is
+                // written into, and resets the do_gga / do_mgga flags the
+                // assembly reads; compute_vxc_fxc evaluates both first and
+                // second derivatives in one libxc call.
+                grid.init_xc();
+                grid.init_fxc();
+                if (x_func > 0) grid.compute_vxc_fxc(x_func, x_pars, thr);
+                if (c_func > 0) grid.compute_vxc_fxc(c_func, c_pars, thr);
+                for (size_t ip = 0; ip < nt; ip++) {
+                  helfem::Matrix drho, dgrho, dtau, djp;
+                  grid.eval_response_fields(dP_exp[ip], drho, dgrho, dtau, djp);
+                  if (check_dfields) {
+                    // The perturbed fields are linear in the perturbation,
+                    // so they must equal a central difference of the
+                    // reference ones. This isolates eval_response_fields
+                    // from the kernel and the assembly.
+                    std::exception_ptr crit_eptr;
+#ifdef _OPENMP
+#pragma omp critical(helfem_dfields_purem)
+#endif
+                    {
+                      try {
+                        grid.check_response_fields(P_exp, dP_exp[ip], drho, dgrho, dtau, djp);
+                      } catch (...) {
+                        crit_eptr = std::current_exception();
+                      }
+                    }
+                    if (crit_eptr) std::rethrow_exception(crit_eptr);
+                    grid.update_density(P_exp);
+                  }
+                  grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau, djp);
+                  grid.eval_Fxc(dHpart[tid][ip]);
                 }
-                grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau, djp);
-                grid.eval_Fxc(dH[ip]);
+              } catch (...) {
+#ifdef _OPENMP
+#pragma omp critical(helfem_xc_exception)
+#endif
+                {
+                  if (!eptr) eptr = std::current_exception();
+                  failed.store(true, std::memory_order_relaxed);
+                }
               }
             }
           }
+          if (eptr) std::rethrow_exception(eptr);
+          for (int t = 0; t < nthread; t++)
+            if (!dHpart[t].empty())
+              for (size_t ip = 0; ip < nt; ip++)
+                dH[ip] += dHpart[t][ip];
         }
         for (size_t ip = 0; ip < dH.size(); ip++)
           dH_e[ip] = basp->remove_boundaries(dH[ip]);
@@ -1204,40 +1413,118 @@ namespace helfem {
                                             const std::vector<helfem::Matrix> & dPb,
                                             std::vector<helfem::Matrix> & dHa_e,
                                             std::vector<helfem::Matrix> & dHb_e, double thr) {
+        const bool nested = helfem_omp_in_parallel();
+        helfem::dftgrid_common::validate_grid_functionals(
+            workers_, nested, x_func, x_pars, c_func, c_pars,
+            /*polarized=*/true, thr, /*response=*/true, /*allow_laplacian=*/true);
         dHa_e.assign(dPa.size(), helfem::Matrix());
         dHb_e.assign(dPa.size(), helfem::Matrix());
         if (dPa.empty())
           return;
         if (dPb.size() != dPa.size())
           throw std::logic_error("Got a different number of alpha and beta perturbations.\n");
-        std::vector<helfem::Matrix> dHa(dPa.size(), helfem::Matrix::Zero(basp->Ndummy(), basp->Ndummy()));
-        std::vector<helfem::Matrix> dHb(dPa.size(), helfem::Matrix::Zero(basp->Ndummy(), basp->Ndummy()));
+        const size_t nt = dPa.size();
+        const Eigen::Index ndum = (Eigen::Index) basp->Ndummy();
+        std::vector<helfem::Matrix> dHa(nt, helfem::Matrix::Zero(ndum, ndum));
+        std::vector<helfem::Matrix> dHb(nt, helfem::Matrix::Zero(ndum, ndum));
         {
-          PureMDFTGridWorker grid(basp, lang);
-          grid.check_grad_tau_lapl(x_func, c_func);
-          grid.set_current(current);
+          // Expand reference and perturbation densities once outside the grid loop.
+          const helfem::Matrix Pa_exp(basp->expand_boundaries(Pa));
+          const helfem::Matrix Pb_exp(basp->expand_boundaries(Pb));
+          std::vector<helfem::Matrix> dPa_exp(nt), dPb_exp(nt);
+          for (size_t ip = 0; ip < nt; ip++) {
+            dPa_exp[ip] = basp->expand_boundaries(dPa[ip]);
+            dPb_exp[ip] = basp->expand_boundaries(dPb[ip]);
+          }
 
-          for (size_t iel = 0; iel < basp->rad_Nel(); iel++) {
-            for (size_t irad = 0; irad < (size_t) basp->r(iel).size(); irad++) {
-              grid.compute_bf(iel, irad);
-              grid.update_density(Pa, Pb);
-              grid.init_xc();
-              grid.init_fxc();
-              if (x_func > 0) grid.compute_vxc_fxc(x_func, x_pars, thr);
-              if (c_func > 0) grid.compute_vxc_fxc(c_func, c_pars, thr);
-              for (size_t ip = 0; ip < dPa.size(); ip++) {
-                helfem::Matrix drho, dgrho, dtau, djp;
-                grid.eval_response_fields(dPa[ip], dPb[ip], drho, dgrho, dtau, djp);
-                if (getenv("HELFEM_CHECK_DFIELDS")) {
-                  grid.check_response_fields(Pa, Pb, dPa[ip], dPb[ip],
-                                              drho, dgrho, dtau, djp);
-                  grid.update_density(Pa, Pb);
+          const std::vector<std::pair<size_t, size_t>> tasks = grid_tasks(basp);
+          const bool check_dfields = (getenv("HELFEM_CHECK_DFIELDS") != nullptr);
+          const int nthread = nested ? 1 : helfem_omp_max_threads();
+          if (!nested) ensure_workers(nthread);
+          std::vector<std::vector<helfem::Matrix>> dHapart(nthread), dHbpart(nthread);
+          std::exception_ptr eptr = nullptr;
+          std::atomic<bool> failed(false);
+
+#ifdef _OPENMP
+#pragma omp parallel if(!nested)
+#endif
+          {
+            PureMDFTGridWorker local_fallback;
+            PureMDFTGridWorker * gridp = nullptr;
+            const int tid = nested ? 0 : helfem_omp_thread_num();
+            try {
+              if (nested || tid >= (int) workers_.size())
+                local_fallback = PureMDFTGridWorker(basp, lang);
+              gridp = (!nested && tid < (int) workers_.size()) ? &workers_[tid] : &local_fallback;
+              gridp->check_grad_tau_lapl(x_func, c_func);
+              gridp->set_current(current);
+              dHapart[tid].assign(nt, helfem::Matrix::Zero(ndum, ndum));
+              dHbpart[tid].assign(nt, helfem::Matrix::Zero(ndum, ndum));
+            } catch (...) {
+#ifdef _OPENMP
+#pragma omp critical(helfem_xc_exception)
+#endif
+              {
+                if (!eptr) eptr = std::current_exception();
+                failed.store(true, std::memory_order_relaxed);
+              }
+            }
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (long it = 0; it < (long) tasks.size(); it++) {
+              if (failed.load(std::memory_order_relaxed))
+                continue;
+              try {
+                PureMDFTGridWorker & grid = *gridp;
+                const size_t iel = tasks[it].first, irad = tasks[it].second;
+                grid.compute_bf(iel, irad);
+                grid.update_density(Pa_exp, Pb_exp);
+                grid.init_xc();
+                grid.init_fxc();
+                if (x_func > 0) grid.compute_vxc_fxc(x_func, x_pars, thr);
+                if (c_func > 0) grid.compute_vxc_fxc(c_func, c_pars, thr);
+                for (size_t ip = 0; ip < nt; ip++) {
+                  helfem::Matrix drho, dgrho, dtau, djp;
+                  grid.eval_response_fields(dPa_exp[ip], dPb_exp[ip], drho, dgrho, dtau, djp);
+                  if (check_dfields) {
+                    std::exception_ptr crit_eptr;
+#ifdef _OPENMP
+#pragma omp critical(helfem_dfields_purem)
+#endif
+                    {
+                      try {
+                        grid.check_response_fields(Pa_exp, Pb_exp, dPa_exp[ip], dPb_exp[ip],
+                                                   drho, dgrho, dtau, djp);
+                      } catch (...) {
+                        crit_eptr = std::current_exception();
+                      }
+                    }
+                    if (crit_eptr) std::rethrow_exception(crit_eptr);
+                    grid.update_density(Pa_exp, Pb_exp);
+                  }
+                  grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau, djp);
+                  grid.eval_Fxc(dHapart[tid][ip], dHbpart[tid][ip], true);
                 }
-                grid.set_response_potential(drho, grid.get_grho(), dgrho, dtau, djp);
-                grid.eval_Fxc(dHa[ip], dHb[ip], true);
+              } catch (...) {
+#ifdef _OPENMP
+#pragma omp critical(helfem_xc_exception)
+#endif
+                {
+                  if (!eptr) eptr = std::current_exception();
+                  failed.store(true, std::memory_order_relaxed);
+                }
               }
             }
           }
+          if (eptr) std::rethrow_exception(eptr);
+          for (int t = 0; t < nthread; t++)
+            if (!dHapart[t].empty())
+              for (size_t ip = 0; ip < nt; ip++) {
+                dHa[ip] += dHapart[t][ip];
+                dHb[ip] += dHbpart[t][ip];
+              }
         }
         for (size_t ip = 0; ip < dHa.size(); ip++) {
           dHa_e[ip] = basp->remove_boundaries(dHa[ip]);

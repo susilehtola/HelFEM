@@ -912,6 +912,58 @@
       "nel_err": 6.8e-10,
       "nuclear": -305.6557116582,
       "total": -127.9904574559
+    },
+    "atomic-B-2p1-tpss-current-purem": {
+      "Coulomb": 11.6135721282,
+      "Exx": 0.0,
+      "XC": -3.8823722641,
+      "_converged": true,
+      "_iterations": 6,
+      "_seconds": 1.2,
+      "err": -6.799,
+      "kinetic": 24.563704871,
+      "nel_err": -6.799e-10,
+      "nuclear": -56.9562455076,
+      "total": -24.6613407725
+    },
+    "atomic-B-2p1-tpss-current-purem-off": {
+      "Coulomb": 11.6135721282,
+      "Exx": 0.0,
+      "XC": -3.8823722641,
+      "_converged": true,
+      "_iterations": 6,
+      "_seconds": 35.2,
+      "err": -6.799,
+      "kinetic": 24.563704871,
+      "nel_err": -6.799e-10,
+      "nuclear": -56.9562455076,
+      "total": -24.6613407725
+    },
+    "atomic-N-gga-u-purem": {
+      "Coulomb": 26.0746001116,
+      "Exx": 0.0,
+      "XC": -6.7087607229,
+      "_converged": true,
+      "_iterations": 7,
+      "_seconds": 1.2,
+      "err": 2.665,
+      "kinetic": 54.3822952835,
+      "nel_err": 2.665e-15,
+      "nuclear": -128.2838902091,
+      "total": -54.5357555369
+    },
+    "atomic-N-gga-u-purem-off": {
+      "Coulomb": 26.0746001116,
+      "Exx": 0.0,
+      "XC": -6.7087607229,
+      "_converged": true,
+      "_iterations": 7,
+      "_seconds": 16.7,
+      "err": 1.066,
+      "kinetic": 54.3822952835,
+      "nel_err": 1.066e-14,
+      "nuclear": -128.2838902091,
+      "total": -54.5357555369
     }
   },
   "metadata": {

@@ -63,7 +63,7 @@ namespace helfem {
         double kfrac, kshort, omega;
         range_separation(opts.x_func, omega, kfrac, kshort);
         const bool have_exx = (kfrac != 0.0 || kshort != 0.0);
-        const bool have_xc  = (opts.x_func != 0 || opts.c_func != 0);
+        const bool have_xc  = (opts.x_func > 0 || opts.c_func > 0);
         bool rs_erfc = false, rs_yukawa = false;
         if (kshort != 0.0)
           is_range_separated(opts.x_func, rs_erfc, rs_yukawa);

@@ -89,6 +89,8 @@ namespace helfem {
         /// away. Profiling put >50% of the run time there.
         size_t cached_iel;
         bool cache_valid;
+        bool cached_need_df = false;
+        bool cached_do_lapl = false;
         helfem::Matrix rad_f, rad_df, rad_d2f;
         /// Dummy-basis indices of the functions in each m block
         std::vector<std::vector<Eigen::Index>> bf_ind_m;
@@ -222,6 +224,11 @@ namespace helfem {
         int lang;
         /// Current-corrected tau~ for meta-GGAs?
         bool current = false;
+        /// Persistent per-thread workers (reuses precomputed angular tables,
+        /// radial element cache, scratch buffers and libxc handles across calls).
+        std::vector<PureMDFTGridWorker> workers_;
+        /// Ensure workers_ has at least nthread initialized workers.
+        void ensure_workers(int nthread);
 
       public:
         PureMDFTGrid();

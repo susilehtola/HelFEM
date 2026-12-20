@@ -3866,6 +3866,106 @@
       ]
     },
     {
+      "name": "atomic-N-gga-u-purem",
+      "code": "atomic",
+      "tags": [
+        "unrestricted",
+        "gga",
+        "open-shell",
+        "consistency",
+        "ci"
+      ],
+      "_why": "spin-polarized N quartet PBE on the analytic-phi (pure-m) atomic XC grid, paired with atomic-N-gga-u-purem-off to pin pure-m against the 3D grid.",
+      "args": [
+        "--Z=7",
+        "--M=4",
+        "--lmax=1",
+        "--mmax=1",
+        "--nelem=5",
+        "--symmetry=1",
+        "--method=gga_x_pbe-gga_c_pbe",
+        "--purem=1"
+      ]
+    },
+    {
+      "name": "atomic-N-gga-u-purem-off",
+      "code": "atomic",
+      "tags": [
+        "unrestricted",
+        "gga",
+        "open-shell",
+        "consistency",
+        "ci"
+      ],
+      "_why": "3D-grid partner of atomic-N-gga-u-purem.",
+      "args": [
+        "--Z=7",
+        "--M=4",
+        "--lmax=1",
+        "--mmax=1",
+        "--nelem=5",
+        "--symmetry=1",
+        "--method=gga_x_pbe-gga_c_pbe",
+        "--purem=0"
+      ]
+    },
+    {
+      "name": "atomic-B-2p1-tpss-current-purem",
+      "code": "atomic",
+      "tags": [
+        "unrestricted",
+        "mgga",
+        "open-shell",
+        "configuration",
+        "consistency",
+        "ci"
+      ],
+      "_why": "current-carrying B 2p_{+1}^1 (M_L=+1 pinned via occs.dat) with TPSS --current=1 on the atomic pure-m XC grid, paired with atomic-B-2p1-tpss-current-purem-off to exercise the azimuthal current channel against the 3D grid.",
+      "args": [
+        "--Z=5",
+        "--M=2",
+        "--lmax=1",
+        "--mmax=1",
+        "--nelem=5",
+        "--symmetry=1",
+        "--method=mgga_x_tpss-mgga_c_tpss",
+        "--current=1",
+        "--readocc=1",
+        "--purem=1"
+      ],
+      "input_files": {
+        "occs.dat": "2 2 0\n1 0 1\n0 0 -1\n"
+      }
+    },
+    {
+      "name": "atomic-B-2p1-tpss-current-purem-off",
+      "code": "atomic",
+      "tags": [
+        "unrestricted",
+        "mgga",
+        "open-shell",
+        "configuration",
+        "consistency",
+        "ci"
+      ],
+      "_why": "3D-grid partner of atomic-B-2p1-tpss-current-purem.",
+      "args": [
+        "--Z=5",
+        "--M=2",
+        "--lmax=1",
+        "--mmax=1",
+        "--nelem=5",
+        "--symmetry=1",
+        "--method=mgga_x_tpss-mgga_c_tpss",
+        "--current=1",
+        "--readocc=1",
+        "--purem=0"
+      ],
+      "input_files": {
+        "occs.dat": "2 2 0\n1 0 1\n0 0 -1\n"
+      }
+    },
+    {
       "name": "diatomic-H2-lda-r-secondorder",
       "code": "diatomic",
       "tags": [
@@ -4775,6 +4875,26 @@
       ],
       "field": "total",
       "tolerance": 1e-08
+    },
+    {
+      "name": "atomic-purem-equals-3d-N-gga",
+      "_why": "atomic --symmetry>=1 defaults to the analytic-phi (pure-m) XC grid; it must reproduce the 3D grid to roundoff for an open-shell GGA.",
+      "cases": [
+        "atomic-N-gga-u-purem",
+        "atomic-N-gga-u-purem-off"
+      ],
+      "field": "total",
+      "tolerance": 1e-09
+    },
+    {
+      "name": "atomic-purem-equals-3d-B-tpss-current",
+      "_why": "atomic pure-m and 3D grids must agree on a current-carrying open-shell meta-GGA (B 2p_{+1}^1 with --current=1), exercising the odd-in-m azimuthal current channel.",
+      "cases": [
+        "atomic-B-2p1-tpss-current-purem",
+        "atomic-B-2p1-tpss-current-purem-off"
+      ],
+      "field": "total",
+      "tolerance": 1e-09
     }
   ]
 }

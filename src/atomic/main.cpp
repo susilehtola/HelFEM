@@ -45,6 +45,7 @@
 
 #include "basis.h"
 #include "dftgrid.h"
+#include "dftgrid_purem.h"
 #include <cfloat>
 
 using namespace helfem;
@@ -70,7 +71,8 @@ int main(int argc, char **argv) {
   parser.add<int>("nquad", 0, "radial quadrature points: DFT grid + auto-convergence seed (no longer sets HF/2e integral accuracy, which now converges automatically; still sets the erfc/range-separated rule)", false, 0);
   parser.add<std::string>("method", 0, "DFT method to use", false, "lda_x");
   parser.add<int>("ldft", 0, "theta rule for dft quadrature (0 for auto)", false, 0);
-  parser.add<int>("mdft", 0, "phi rule for dft quadrature (0 for auto)", false, 0);
+  parser.add<int>("mdft", 0, "phi rule for dft quadrature (0 for auto; unused by the pure-m path)", false, 0);
+  parser.add<int>("purem", 0, "pure-m XC fast path (analytic phi): -1 auto (on when symmetry>=1), 0 off, 1 force on", false, -1);
   parser.add<double>("dftthr", 0, "density threshold for dft", false, 1e-12);
   parser.add<bool>("current", 0, "evaluate tau-dependent meta-GGAs at the gauge-invariant, current-corrected tau - j_p^2/(2 rho)", false, false);
   parser.add<int>("primbas", 0, "primitive radial basis", false, 5);
@@ -169,6 +171,7 @@ int main(int argc, char **argv) {
   const std::string method = parser.get<std::string>("method");
   const int    ldft_arg   = parser.get<int>("ldft");
   const int    mdft_arg   = parser.get<int>("mdft");
+  const int    purem_arg  = parser.get<int>("purem");
   const double dftthr     = parser.get<double>("dftthr");
   const bool   current    = parser.get<bool>("current");
   const int    primbas    = parser.get<int>("primbas");
@@ -256,7 +259,7 @@ int main(int argc, char **argv) {
   double kfrac, kshort, omega;
   range_separation(x_func, omega, kfrac, kshort);
   const bool have_exx = (kfrac != 0.0 || kshort != 0.0);
-  const bool have_xc  = (x_func != 0 || c_func != 0);
+  const bool have_xc  = (x_func > 0 || c_func > 0);
   bool rs_erfc = false, rs_yukawa = false;
   if (kshort != 0.0)
     is_range_separated(x_func, rs_erfc, rs_yukawa);
@@ -347,8 +350,13 @@ int main(int argc, char **argv) {
 
   const int ldft = ldft_arg > 0 ? ldft_arg : 4 * lmax + 12;
   const int mdft = mdft_arg > 0 ? mdft_arg : 4 * mmax + 12;
-  auto grid = helfem::atomic::dftgrid::DFTGrid(&basis, ldft, mdft);
+  const bool purem_xc = (purem_arg < 0) ? (symm_eff >= 1) : (purem_arg != 0);
+  if (purem_xc && symm_eff < 1)
+    throw std::logic_error("The pure-m XC path requires --symmetry >= 1: with symmetry=0 the orbitals may mix m and the density is no longer phi-independent.\n");
+  auto grid   = helfem::atomic::dftgrid::DFTGrid(&basis, ldft, mdft);
+  auto pmgrid = helfem::atomic::dftgrid_purem::PureMDFTGrid(&basis, ldft);
   grid.set_current(current);
+  pmgrid.set_current(current);
   basis.compute_tei(have_exx);
   // Precompute the range-separated exchange kernel if the functional uses
   // one. Yukawa (screened Coulomb) and erfc (complementary error-function)
@@ -408,11 +416,34 @@ int main(int argc, char **argv) {
   auto blocked_density = [&](const OpenOrbitalOptimizer::DensityMatrix<OOO_Real, OOO_Real> & dm) {
     const auto & orbitals    = dm.first;
     const auto & occupations = dm.second;
-    helfem::Cube P(nsym * nparttype);
-    for (size_t b = 0; b < nsym * nparttype; ++b) {
+    const size_t nblocks = nsym * nparttype;
+    helfem::Cube P(nblocks);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (size_t b = 0; b < nblocks; ++b) {
       const size_t k = b % nsym;
-      const helfem::Matrix C_k = Sinvh[k] * orbitals[b];
-      P[b] = C_k * occupations[b].asDiagonal() * C_k.transpose();
+      const Eigen::Index nbf_k = Sinvh[k].rows();
+      const auto & occ = occupations[b];
+      Eigen::Index nocc = 0;
+      for (Eigen::Index i = 0; i < occ.size(); ++i)
+        if (occ(i) != 0.0) ++nocc;
+      if (nocc == 0) {
+        P[b] = helfem::Matrix::Zero(nbf_k, nbf_k);
+        continue;
+      }
+      helfem::Matrix C_occ(orbitals[b].rows(), nocc);
+      helfem::Vector w_occ(nocc);
+      Eigen::Index col = 0;
+      for (Eigen::Index i = 0; i < occ.size(); ++i) {
+        if (occ(i) != 0.0) {
+          C_occ.col(col) = orbitals[b].col(i);
+          w_occ(col) = occ(i);
+          ++col;
+        }
+      }
+      const helfem::Matrix C_k = Sinvh[k] * C_occ;
+      P[b].noalias() = (C_k * w_occ.asDiagonal()) * C_k.transpose();
     }
     return P;
   };
@@ -446,8 +477,12 @@ int main(int argc, char **argv) {
     if (restricted) {
       for (size_t k = 0; k < nsym; ++k) scatter(P, k);
       if (have_xc) {
-        grid.eval_Fxc(x_func, x_pars, c_func, c_pars, P, XCa,
-                       Exc, nelnum, ekin_grid, dftthr);
+        if (purem_xc)
+          pmgrid.eval_Fxc(x_func, x_pars, c_func, c_pars, P, XCa,
+                          Exc, nelnum, ekin_grid, dftthr);
+        else
+          grid.eval_Fxc(x_func, x_pars, c_func, c_pars, P, XCa,
+                        Exc, nelnum, ekin_grid, dftthr);
       }
       if (have_exx) Pa = 0.5 * P;
     } else {
@@ -456,24 +491,28 @@ int main(int argc, char **argv) {
       for (size_t k = 0; k < nsym; ++k) { scatter(Pa, k); scatter(Pb, nsym + k); }
       P = Pa + Pb;
       if (have_xc) {
-        grid.eval_Fxc(x_func, x_pars, c_func, c_pars, Pa, Pb,
-                       XCa, XCb, Exc, nelnum, ekin_grid, nelb > 0, dftthr);
+        if (purem_xc)
+          pmgrid.eval_Fxc(x_func, x_pars, c_func, c_pars, Pa, Pb,
+                          XCa, XCb, Exc, nelnum, ekin_grid, nelb > 0, dftthr);
+        else
+          grid.eval_Fxc(x_func, x_pars, c_func, c_pars, Pa, Pb,
+                        XCa, XCb, Exc, nelnum, ekin_grid, nelb > 0, dftthr);
       }
     }
 
-    const double Ekin = (P * T).trace();
-    const double Enuc = (P * Vnuc).trace();
+    const double Ekin = P.cwiseProduct(T.transpose()).sum();
+    const double Enuc = P.cwiseProduct(Vnuc.transpose()).sum();
     // External-field contributions. Vel/Vmag/Vconf are zero matrices when
-    // the corresponding coupling is disabled, so the traces cost O(Nbf).
+    // the corresponding coupling is disabled, so the traces cost O(Nbf^2).
     // The -Bz/2 * (nela-nelb) piece is the Ms.Bz spin-Zeeman term:
     // restricted mode has nela == nelb so it vanishes there.
-    const double Eefield = have_efield ? (P * Vel).trace()  : 0.0;
+    const double Eefield = have_efield ? P.cwiseProduct(Vel.transpose()).sum()  : 0.0;
     const double Emfield = have_bfield
-        ? (P * Vmag).trace() - 0.5 * Bz * (nela - nelb) : 0.0;
-    const double Econf   = have_conf   ? (P * Vconf).trace() : 0.0;
+        ? P.cwiseProduct(Vmag.transpose()).sum() - 0.5 * Bz * (nela - nelb) : 0.0;
+    const double Econf   = have_conf   ? P.cwiseProduct(Vconf.transpose()).sum() : 0.0;
 
     const helfem::Matrix J = basis.coulomb(P);
-    const double Ecoul = 0.5 * (P * J).trace();
+    const double Ecoul = 0.5 * P.cwiseProduct(J.transpose()).sum();
 
     // --- HF exchange: K = kfrac * basis.exchange(P) + kshort * basis.rs_exchange(P).
     //     Sign convention is baked into basis.exchange (it returns the
@@ -499,8 +538,11 @@ int main(int argc, char **argv) {
       if (have_bfield) printf(" Emfield %.10f", Emfield);
       if (have_conf)   printf(" Econf %.10f",   Econf);
       if (Enucr != 0.0) printf(" Enucr %.10f",  Enucr);
-      printf("  total %.10f  (nel err %.3e)\n",
-              Etot, nelnum - static_cast<double>(Ntot));
+      if (have_xc)
+        printf("  total %.10f  (nel err %.3e)\n",
+                Etot, nelnum - static_cast<double>(Ntot));
+      else
+        printf("  total %.10f\n", Etot);
     }
     fflush(stdout);
 
@@ -543,6 +585,9 @@ int main(int argc, char **argv) {
     helfem::Cube F_blocks;
     const double Etot = fock_fem(blocked_density(dm), F_blocks, true);
     OpenOrbitalOptimizer::FockMatrix<OOO_Real> fock(nsym * nparttype);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
     for (size_t b = 0; b < nsym * nparttype; ++b) {
       const size_t k = b % nsym;
       fock[b] = F_blocks[b].size()
@@ -601,21 +646,36 @@ int main(int argc, char **argv) {
 
     std::vector<helfem::Matrix> dXCa, dXCb;
     if (have_xc) {
-      if (restricted)
-        grid.eval_Fxc_response(x_func, x_pars, c_func, c_pars, P, dP, dXCa, dftthr);
-      else
-        grid.eval_Fxc_response(x_func, x_pars, c_func, c_pars, Pa, Pb,
-                                dPa, dPb, dXCa, dXCb, dftthr);
+      if (restricted) {
+        if (purem_xc)
+          pmgrid.eval_Fxc_response(x_func, x_pars, c_func, c_pars, P, dP, dXCa, dftthr);
+        else
+          grid.eval_Fxc_response(x_func, x_pars, c_func, c_pars, P, dP, dXCa, dftthr);
+      } else {
+        if (purem_xc)
+          pmgrid.eval_Fxc_response(x_func, x_pars, c_func, c_pars, Pa, Pb,
+                                   dPa, dPb, dXCa, dXCb, dftthr);
+        else
+          grid.eval_Fxc_response(x_func, x_pars, c_func, c_pars, Pa, Pb,
+                                 dPa, dPb, dXCa, dXCb, dftthr);
+      }
     }
 
     for (size_t it = 0; it < nt; ++it) {
-      const helfem::Matrix dJ = basis.coulomb(dP[it]);
+      const helfem::Matrix dJ = (dP[it].cwiseAbs().maxCoeff() != 0.0)
+          ? basis.coulomb(dP[it])
+          : helfem::Matrix::Zero(Nbf, Nbf);
       // Exchange is linear in the density, so its response is the same
       // contraction applied to the perturbation.
       helfem::Matrix dKa, dKb;
       if (have_exx) {
-        dKa = exchange_kernel(dPa[it]);
-        if (!restricted) dKb = exchange_kernel(dPb[it]);
+        dKa = (dPa[it].cwiseAbs().maxCoeff() != 0.0)
+            ? exchange_kernel(dPa[it])
+            : helfem::Matrix::Zero(Nbf, Nbf);
+        if (!restricted)
+          dKb = (dPb[it].cwiseAbs().maxCoeff() != 0.0)
+              ? exchange_kernel(dPb[it])
+              : helfem::Matrix::Zero(Nbf, Nbf);
       }
       helfem::Matrix dFa = dJ, dFb;
       if (have_xc)  dFa += dXCa[it];
