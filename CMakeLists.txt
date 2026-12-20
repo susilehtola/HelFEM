@@ -594,9 +594,14 @@ if(NOT OpenOrbitalOptimizer_FOUND)
     # joint ARH step. bef468d checked only frozen_occupations there, so a
     # converged non-aufbau --readocc configuration was re-occupied across
     # blocks after convergence and drifted to a different state.
+    #
+    # 46a9884 stops the occupation-Hessian probes from handing the Fock
+    # builder occupations outside [0, max_occ] (a DFT functional returns
+    # NaN on the resulting negative density), and skips those probes when
+    # no relaxed-occupation refinement will read them.
     FetchContent_Declare(OpenOrbitalOptimizer
         GIT_REPOSITORY https://github.com/susilehtola/OpenOrbitalOptimizer.git
-        GIT_TAG        c83f9546155a59974e3485ff5d12a2fe8e8c0055)
+        GIT_TAG        46a98846b9c5ef83a3618130d1a42320873ca28a)
     helfem_fetch_privately(OpenOrbitalOptimizer
         INSTALL_DIRS OpenOrbitalOptimizer_INSTALL_CMAKEDIR)
 else()
