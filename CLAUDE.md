@@ -192,7 +192,12 @@ Two habits worth keeping:
   reach ~1e15 near the axis; the four-point energy polarization has its
   own truncation there, and it lands at 1e-5 (PBE) to 3e-3 (TPSS) however
   exact the Hessian is. `gensap`/`aij` gate on the laplacian instead,
-  because a spherically averaged radial grid has no such term.
+  because a spherically averaged radial grid has no such term. Both
+  `atomic` and `diatomic` default to their analytic-phi (`--purem`) XC
+  grids at `--symmetry >= 1` (`--purem=0` selects the 3D grid, `--purem=1`
+  at `--symmetry=0` is refused, and `--mdft` is ignored on the pure-m
+  path); both grids carry the same polar metric and match to all printed
+  digits on PBE, TPSS and TPSS `--current`.
 
   To test the kernel itself, use `HELFEM_CHECK_DFOCK` below, which
   compares the response Fock matrix directly and reaches the same floor
@@ -394,11 +399,19 @@ supplies j_p and assembles y against the pair's current density.
 
 - **3D workers** (atomic, diatomic): three components, from the complex
   basis values, so they hold whatever the density matrix couples.
-- **Pure-m worker**: the current is purely azimuthal,
+- **Pure-m workers** (atomic, diatomic): the current is purely azimuthal,
   j_phi = sum_m m rho_m / h_phi. Its y term is the one piece of the XC
   matrix that is ODD in m, so the +m / -m block mirroring in `eval_Fxc`
   negates it for the mirrored block rather than copying it. At
   `--symmetry=3` the shared +m / -m density makes j_phi vanish exactly.
+  In `atomic`, `--symmetry>=1` uses this analytic-phi XC grid
+  (`src/atomic/dftgrid_purem.cpp`) by default (`--purem=-1`); `--purem=0`
+  selects the 3D grid, `--purem=1` at `--symmetry=0` is refused, and
+  `--mdft` is ignored on the pure-m path. Measured against the 3D grid
+  (`--nelem=5 --lmax=2 --mmax=2 --symmetry=1`), the two agree to all
+  printed digits for N quartet PBE (`-54.5357555369`), N quartet TPSS
+  (`-54.6161732237`), and B 2p^1 TPSS with `--current=0` (`-24.6581195074`)
+  and `--current=1` (`-24.6613424157`).
 - **Empty spin channels.** Below the density threshold a channel's
   current is dropped from tau~, the potential and the kernel alike, since
   j / rho is 0/0 there (the beta channel of a hydrogen atom); doing it in
