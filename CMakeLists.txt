@@ -587,9 +587,16 @@ if(NOT OpenOrbitalOptimizer_FOUND)
     # It also fixes the cleanup() segfault on a single-entry orbital
     # history, which a one-electron ion reaches through the default method
     # set as soon as the first DIIS error exceeds 1 and DIIS is dropped.
+    #
+    # c83f954 makes the per-block electron counts of
+    # fixed_number_of_particles_per_block() -- what --readocc sets -- hold
+    # through the Aufbau cleanup, the KKT occupation refinement and the
+    # joint ARH step. bef468d checked only frozen_occupations there, so a
+    # converged non-aufbau --readocc configuration was re-occupied across
+    # blocks after convergence and drifted to a different state.
     FetchContent_Declare(OpenOrbitalOptimizer
         GIT_REPOSITORY https://github.com/susilehtola/OpenOrbitalOptimizer.git
-        GIT_TAG        bef468dfb24241ea6e44d73e2d749182d45dce16)
+        GIT_TAG        c83f9546155a59974e3485ff5d12a2fe8e8c0055)
     helfem_fetch_privately(OpenOrbitalOptimizer
         INSTALL_DIRS OpenOrbitalOptimizer_INSTALL_CMAKEDIR)
 else()

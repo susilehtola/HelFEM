@@ -964,6 +964,28 @@
       "nel_err": 1.066e-14,
       "nuclear": -128.2838902091,
       "total": -54.5357555369
+    },
+    "atomic-Be-2s-3d-readocc-hf": {
+      "Coulomb": 6.2349568599,
+      "Exx": -2.5539152049,
+      "XC": 0.0,
+      "_converged": true,
+      "_iterations": 9,
+      "_seconds": 2.1,
+      "kinetic": 14.3342262579,
+      "nuclear": -32.3494807335,
+      "total": -14.3342128206
+    },
+    "atomic-Be-2s-3d-readocc-hf-secondorder": {
+      "Coulomb": 6.2349642959,
+      "Exx": -2.5539120038,
+      "XC": 0.0,
+      "_converged": true,
+      "_iterations": 10,
+      "_seconds": 3.8,
+      "kinetic": 14.3342160231,
+      "nuclear": -32.3494811412,
+      "total": -14.334212826
     }
   },
   "metadata": {
