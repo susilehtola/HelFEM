@@ -352,16 +352,16 @@
       "total": -2.8348356241
     },
     "atomic-He-mgga-r": {
-      "Coulomb": 2.0455707812,
+      "Coulomb": 2.0455713659,
       "Exx": 0.0,
-      "XC": -1.0712420655,
+      "XC": -1.071242355,
       "_converged": true,
       "_iterations": 6,
-      "_seconds": 4.7,
-      "err": 8.882,
-      "kinetic": 2.8717489015,
-      "nel_err": 8.882e-16,
-      "nuclear": -6.7557414781,
+      "_seconds": 0.3,
+      "err": -1.998,
+      "kinetic": 2.8717502502,
+      "nel_err": -1.998e-15,
+      "nuclear": -6.755743122,
       "total": -2.9096638609
     },
     "atomic-He-mgga-u": {

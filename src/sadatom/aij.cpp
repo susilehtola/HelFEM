@@ -98,7 +98,16 @@ int main(int argc, char **argv) {
   // against 555 and Cr 658 against 571, to the same energies.
   // Closed shells pay for it -- Ar goes from 7 builds to 39 -- but an
   // atomic Fock build is milliseconds, and a wrong answer is not.
-  parser.add<std::string>("scfmethods", 0, "SCF convergence methods: '+' separated subset of DIIS, ODA, CG, LBFGS", false, "ODA + CG");
+  //
+  // ARH rather than CG alongside ODA: its curvature model also covers
+  // the occupations. Measured spin-restricted at --nelem=5, total Fock
+  // builds to the same converged energy with ODA+CG against ODA+ARH:
+  // Ni 595 against 92, Fe 207 against 88, Cr 143 against 86, Ar 34
+  // against 35, Al in 6 jellium electrons 47 against 54. On Z=0 in 3846
+  // jellium electrons neither converges in 1024 iterations, but ARH is
+  // at -291.4033 where CG stalls at -291.2453; the minimum is -291.5335,
+  // which --secondorder=1 reaches.
+  parser.add<std::string>("scfmethods", 0, "SCF convergence methods: '+' separated subset of DIIS, LCIIS, ODA, CG, LBFGS, ARH", false, "ODA + ARH");
   parser.add<std::string>("loadfock", 0, "file to load guess fock matrix from", false, "");
   parser.add<std::string>("savefock", 0, "file to save fock matrix to", false, "");
   parser.add<bool>("saveorb", 0, "save radial orbitals to disk?", false, false);

@@ -15,18 +15,15 @@
 # dependencies are located with find_package / pkg-config and consumed
 # as imported targets. See the option documentation below for the few
 # knobs that remain (BLAS integer width, external BLAS, OpenMP).
-cmake_minimum_required(VERSION 3.20)
+# 3.21: OpenOrbitalOptimizer and libxc both need it when they are fetched,
+# and it provides PROJECT_IS_TOP_LEVEL.
+cmake_minimum_required(VERSION 3.21)
 project(helfem CXX)
 
 # Is HelFEM the top-level project, or is it being consumed by another build?
-# PROJECT_IS_TOP_LEVEL would say, but it arrived in CMake 3.21 and we require
-# 3.20, so derive it. Used to keep choices that are reasonable for a standalone
-# build from being imposed on a parent project.
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    set(HELFEM_IS_TOP_LEVEL TRUE)
-else()
-    set(HELFEM_IS_TOP_LEVEL FALSE)
-endif()
+# Used to keep choices that are reasonable for a standalone build from being
+# imposed on a parent project.
+set(HELFEM_IS_TOP_LEVEL ${PROJECT_IS_TOP_LEVEL})
 
 # All in-tree static archives are built PIC so they can be linked into a
 # shared object (the pybind11 _helfem module, or a downstream shared
@@ -594,9 +591,34 @@ if(NOT OpenOrbitalOptimizer_FOUND)
     # joint ARH step. bef468d checked only frozen_occupations there, so a
     # converged non-aufbau --readocc configuration was re-occupied across
     # blocks after convergence and drifted to a different state.
+    #
+    # 46a9884 stops the occupation-Hessian probes from handing the Fock
+    # builder occupations outside [0, max_occ] (a DFT functional returns
+    # NaN on the resulting negative density), and skips those probes when
+    # no relaxed-occupation refinement will read them.
+    #
+    # 0c07ee3 carries the OOO fixes to the optimal-damping step, the A/EDIIS
+    # weights, the line searches and the convergence tests, among others.
+    # It renames OOO's own targets with a project prefix but keeps the
+    # OpenOrbitalOptimizer::OpenOrbitalOptimizer alias linked below. It
+    # needs CMake 3.21, which is HelFEM's minimum as well.
+    #
+    # ab37690 no longer mistakes a rise in energy for noise near
+    # convergence, sets the orbital-gradient noise floor from the actual
+    # roundoff instead of a 6-300x overestimate, and refines partial
+    # occupations only towards an energy minimum.
+    #
+    # 2e99558 relaxes open shells fully between optimal-damping steps,
+    # learns from the damping step's failed trials, and saves Fock builds
+    # in the damping steps of open shells.
+    #
+    # 6e18d25 stops spending Fock builds on damping-step refits that gain
+    # little (the jellium regression of 5190afc), lets DIIS stand down for
+    # fractional occupations under ODA, and relaxes the orbitals between
+    # damping steps. Rotation steps count as iterations.
     FetchContent_Declare(OpenOrbitalOptimizer
         GIT_REPOSITORY https://github.com/susilehtola/OpenOrbitalOptimizer.git
-        GIT_TAG        c83f9546155a59974e3485ff5d12a2fe8e8c0055)
+        GIT_TAG        6e18d2518e60d91e64076cfb195521a24da094f8)
     helfem_fetch_privately(OpenOrbitalOptimizer
         INSTALL_DIRS OpenOrbitalOptimizer_INSTALL_CMAKEDIR)
 else()
@@ -693,14 +715,6 @@ if(HELFEM_BINARIES)
             set(HELFEM_LIBXC_PROVIDER "pkgconfig")
             message(STATUS "libxc ${LIBXC_VERSION} (pkg-config)")
         elseif(HELFEM_FETCH_LIBXC)
-            # libxc's own CMakeLists requires 3.21; HelFEM requires only 3.20.
-            if(CMAKE_VERSION VERSION_LESS 3.21)
-                message(FATAL_ERROR
-                    "libxc was not found, and building it from source needs "
-                    "CMake >= 3.21 (this is ${CMAKE_VERSION}). Install libxc "
-                    "and put its prefix on CMAKE_PREFIX_PATH, or use a newer "
-                    "CMake.")
-            endif()
             message(STATUS "libxc not found; fetching ${HELFEM_LIBXC_FETCH_TAG} "
                            "from gitlab.com/libxc/libxc")
             include(FetchContent)
